@@ -666,6 +666,10 @@ function openSlideUpload(course){
       };
       const worker = async ()=>{ while(next < jobs.length){ const g = jobs[next++]; await processJob(g); } };
       await Promise.all(Array.from({length:Math.min(2, jobs.length)}, worker));
+      if(ok && courseDocs(course.id,'exam').length){
+        try { const n = await remapTopics(S.courses.find(x=>x.id===course.id) || course, m=>b.update(m)); if(n) toast(`Çıkmışlar yeni slaytlara göre eşlendi (${n} soru).`); }
+        catch(e){ toast('Çıkmışlar eşlenemedi: '+e.message, true); }
+      }
       b.done();
       if(ok) toast(ok+' dosya analiz edildi.');
       if(imgErr) toast('Bazı slayt görselleri kaydedilemedi: '+imgErr, true);
@@ -910,6 +914,52 @@ async function startQuiz(c, topics, n, title){
       h('div',{style:{textAlign:'right', marginTop:'12px'}}, nextBtn));
   };
   show();
+}
+
+/* ---------- çıkmışları konulara yeniden eşleme ---------- */
+function remapPrompt(c, topicList, items){
+  return `Ders: "${c.name}". Aşağıdaki sınav sorularının her birini verilen konu listesindeki EN UYGUN konuya eşle.
+Konu adını listeden BİREBİR kopyala. Hiçbir konu uymuyorsa kısa yeni bir konu adı yaz.
+Konu listesi: ${JSON.stringify(topicList)}
+Sorular: ${JSON.stringify(items)}
+SADECE şu JSON'u döndür: {"map":[{"i":0,"topic":"konu adı"}]}`;
+}
+async function remapTopics(c, onProgress){
+  const exams = courseDocs(c.id,'exam');
+  if(!exams.length) return 0;
+  const topicList = courseDocs(c.id,'slide').flatMap(d=>arr(d.data?.topics).map(t=>({konu:t.name, slayt:d.title, ozet:str(t.summary).slice(0,140)})));
+  if(!topicList.length) throw new Error('Önce slayt yükle.');
+  const names = new Map(topicList.map(t=>[norm(t.konu), t.konu]));
+  const items = exams.flatMap(d=>arr(d.data?.questions).map(q=>({d, q})));
+  let changed = 0;
+  for (let start=0; start<items.length; start+=80){
+    onProgress?.(`Çıkmışlar konulara eşleniyor (${Math.min(start+80, items.length)}/${items.length} soru)…`);
+    const chunk = items.slice(start, start+80);
+    const res = await gemini([{text:remapPrompt(c, topicList, chunk.map((x,k)=>({i:k, soru:str(x.q.text).slice(0,300), eski_konu:x.q.topic})))}]);
+    for (const m of arr(res.map)){
+      const x = chunk[parseInt(m.i)];
+      if(!x || !str(m.topic).trim()) continue;
+      const nm = names.get(norm(m.topic)) || str(m.topic).trim();
+      if(nm !== x.q.topic){ x.q.topic = nm; x.d._dirty = true; changed++; }
+    }
+  }
+  for (const d of exams){
+    if(!d._dirty) continue;
+    const {error} = await sb.from('documents').update({data:d.data}).eq('id', d.id);
+    if(error) throw error;
+    delete d._dirty;
+  }
+  if(c.profile && changed) await updateCourse(c.id, {profile:{...c.profile, question_count:null}});
+  return changed;
+}
+async function runRemap(c){
+  if(!needKey()) return;
+  const b = busy('Çıkmışlar konulara eşleniyor…');
+  try {
+    const n = await remapTopics(c, m=>b.update(m));
+    toast(n ? `${n} sorunun konusu güncellendi.` : 'Eşleşmeler zaten doğru, değişiklik yok.');
+  } catch(e){ toast(e.message, true); }
+  b.done(); render();
 }
 
 /* ---------- görünümler ---------- */
@@ -1195,6 +1245,7 @@ function viewExams(c){
   const exams = sortedExams(c.id).reverse();
   return h('div',{class:'grid'},
     h('div',{class:'row'}, h('button',{class:'btn primary', onclick:()=>openExamUpload(c)}, '+ Çıkmış yükle'),
+      exams.length && courseDocs(c.id,'slide').length ? h('button',{class:'btn', onclick:()=>runRemap(c)}, 'Konuları yeniden eşle') : null,
       h('span',{class:'small muted'}, 'Ne kadar çok yıl yüklersen hoca analizi o kadar isabetli olur.')),
     exams.length ? exams.map(d=>{
       const qs = arr(d.data?.questions);
