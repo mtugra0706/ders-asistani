@@ -147,6 +147,8 @@ dl.terms dd{margin:0;color:var(--text-2)}
 .score{font-size:44px;font-weight:800}
 .center-small{text-align:center;padding:20px 0}
 .tact{display:flex;gap:8px;flex-wrap:wrap}
+.slidegroup{display:grid;gap:10px;scroll-margin-top:70px}
+.sghead{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 4px 2px;border-top:2px solid var(--line)}
 /* questions */
 .q{border-top:1px solid var(--line);padding:12px 0;display:grid;grid-template-columns:44px 1fr;gap:10px}
 .q:first-child{border-top:0}
@@ -472,9 +474,8 @@ function fileToPart(file){
 function slidePrompt(course, existing, pageInfo){
   return `Sen bir üniversite ders asistanısın. Ders: "${course.name}"${course.instructor?` (Hoca: ${course.instructor})`:''}.
 Ekteki ders slaytlarını/notlarını analiz et. Öğrenci uzun metin okumayı sevmiyor ve GÖRSEL öğreniyor: her şeyi kısa, net, sade Türkçe ile yaz.
-${existing.length?`Bu derste daha önce şu konu adları kullanıldı: ${JSON.stringify(existing)}. Aynı konuysa AYNI adı kullan.`:''}
 ${pageInfo||''}
-Slaytları mantıklı konulara böl (genelde 3-12 konu). "visuals" alanına konuyu en iyi anlatan şema, grafik, tablo, resim ya da diyagram içeren EN FAZLA 3 sayfa yaz; sadece yazı olan sayfaları seçme, uygun sayfa yoksa boş dizi [] ver. SADECE şu JSON'u döndür:
+Slaytları mantıklı konulara böl (genelde 3-12 konu). Konu adlarını SADECE bu dosyanın içeriğinden çıkar; her konunun adı farklı ve içeriği tam anlatan cinsten olsun. "visuals" alanına konuyu en iyi anlatan şema, grafik, tablo, resim ya da diyagram içeren EN FAZLA 3 sayfa yaz; sadece yazı olan sayfaları seçme, uygun sayfa yoksa boş dizi [] ver. SADECE şu JSON'u döndür:
 {
  "title": "bu dosyanın kısa başlığı",
  "topics": [
@@ -635,9 +636,11 @@ function openSlideUpload(course){
             try { pdf = await openPdf(group[0]); } catch {}
             if(pdf) pageInfo = `Bu PDF toplam ${pdf.numPages} sayfa. "page" alanında PDF'teki sırayı kullan (1-${pdf.numPages}), slaytın üstünde yazan numarayı değil.`;
           } else pageInfo = `Ekte ${group.length} fotoğraf var. "page" alanı fotoğrafın sırasıdır (1-${group.length}).`;
-          const parts = [{text:slidePrompt(course, courseTopics(course.id).map(t=>t.name), pageInfo)}, ...await Promise.all(group.map(fileToPart))];
+          const parts = [{text:slidePrompt(course, [], pageInfo)}, ...await Promise.all(group.map(fileToPart))];
           const res = await gemini(parts);
           const topics = arr(res.topics);
+          const seen = new Map();
+          for (const t of topics){ const k = norm(t.name); const n = (seen.get(k)||0)+1; seen.set(k, n); if(n>1) t.name = `${t.name} (${n})`; }
           const docId = crypto.randomUUID();
           const maxPage = isPdf ? (pdf?.numPages||0) : group.length;
           const wanted = [...new Set(topics.flatMap(t=>arr(t.visuals).slice(0,3).map(v=>parseInt(v.page)).filter(n=>n>=1 && n<=maxPage)))].slice(0,40);
@@ -1113,66 +1116,79 @@ function freqBadge(n, maxN, examCount, total){
     `${n} soru · ${examCount}/${total} sınav`);
 }
 
+function topicCard(c, t, open, fm, maxN, totalExams){
+  const f = fm.get(norm(t.name));
+  const d = h('details',{class:'card topic', open},
+    h('summary',{}, h('span',{class:'nm'}, t.name), freqBadge(f?.count||0, maxN, f?.exams.size||0, totalExams),
+      t.pages && h('span',{class:'small muted'}, 's. '+t.pages)),
+    h('div',{class:'topic-body'},
+      h('div',{class:'tact'},
+        h('button',{class:'btn small', onclick:()=>askTopic(c, t)}, 'Anlamadığım yeri sor'),
+        h('button',{class:'btn small', onclick:()=>startQuiz(c, [t], 5, `Quiz: ${t.name}`)}, 'Bu konudan quiz (5 soru)')),
+      t.summary && h('p',{style:{margin:0,fontSize:'16px'}}, t.summary),
+      arr(t.visuals).length ? h('div',{class:'vis'}, arr(t.visuals).map(v=>h('figure',{},
+        h('img',{dataset:{path:v.path}, alt:v.caption||t.name, loading:'lazy', onclick:e=>lightbox(e.target.src, v.caption)}),
+        h('figcaption',{}, v.caption, h('span',{class:'muted'}, ` · s. ${v.page}`))))) : null,
+      str(t.diagram).trim() && h('div',{class:'diagram', dataset:{mermaid:str(t.diagram)}}, h('span',{class:'small muted'},'Harita çiziliyor…')),
+      arr(t.key_points).length ? h('div',{}, h('h3',{},'Ana noktalar'), h('ul',{class:'kp'}, arr(t.key_points).map(k=>h('li',{}, k)))) : null,
+      arr(t.terms).length ? h('div',{}, h('h3',{},'Kavramlar'), h('dl',{class:'terms'}, arr(t.terms).flatMap(x=>[h('dt',{}, x.term), h('dd',{}, x.def)]))) : null,
+      arr(t.formulas).length ? h('div',{}, h('h3',{},'Formüller'), arr(t.formulas).map(x=>h('span',{class:'formula'}, x))) : null,
+      f ? h('div',{}, h('h3',{},'Bu konudan çıkan sorular'),
+        ...courseQuestions(c.id).filter(q=>norm(q.topic)===norm(t.name)).slice(0,6).map(q=>h('div',{class:'pred', style:{marginBottom:'6px'}},
+          h('div',{class:'chips', style:{marginBottom:'4px'}}, h('span',{class:'chip'}, examLabel(q._doc)), q.qtype && h('span',{class:'chip'}, q.qtype), q.points!=null && h('span',{class:'chip'}, q.points+' puan')),
+          h('div',{class:'small'}, q.text)))) : null));
+  d.addEventListener('toggle', ()=>{ if(d.open){ renderMermaid(d); hydrateImages(d).catch(()=>{}); } });
+  return d;
+}
+
 function viewTopics(c){
   const topics = courseTopics(c.id);
   const fm = topicFreq(c.id);
   const totalExams = courseDocs(c.id,'exam').length;
   const maxN = Math.max(1, ...[...fm.values()].map(x=>x.count));
-  const sorted = topics.slice().sort((a,b)=> S.topicSort==='freq'
-    ? ((fm.get(norm(b.name))?.count||0) - (fm.get(norm(a.name))?.count||0)) || a._order-b._order
-    : a._order-b._order);
-  const examOnly = [...fm.entries()].filter(([k])=>!topics.some(t=>norm(t.name)===k)).map(([,v])=>v).sort((a,b)=>b.count-a.count);
-  const slides = courseDocs(c.id,'slide');
+  const slides = courseDocs(c.id,'slide').slice().sort((a,b)=>a.created_at<b.created_at?-1:1);
+  const allTopics = slides.flatMap(d=>arr(d.data?.topics));
+  const examOnly = [...fm.entries()].filter(([k])=>!allTopics.some(t=>norm(t.name)===k)).map(([,v])=>v).sort((a,b)=>b.count-a.count);
+  const sortTopics = list=>list.map((t,i)=>({t,i})).sort((a,b)=> S.topicSort==='freq'
+    ? ((fm.get(norm(b.t.name))?.count||0) - (fm.get(norm(a.t.name))?.count||0)) || a.i-b.i
+    : a.i-b.i).map(x=>x.t);
 
-  const head = h('div',{class:'row', style:{marginBottom:'14px'}},
+  const head = h('div',{class:'row', style:{marginBottom:'6px'}},
     h('button',{class:'btn primary', onclick:()=>openSlideUpload(c)}, '+ Slayt yükle'),
     topics.length ? h('button',{class:'btn', onclick:()=>{
       const pick = topics.slice().sort((a,b)=>(fm.get(norm(b.name))?.count||0)-(fm.get(norm(a.name))?.count||0)).slice(0,6);
       startQuiz(c, pick, 10, 'Karışık quiz: sık çıkan konular');
     }}, 'Karışık quiz (10 soru)') : null,
     h('div',{class:'spacer'}),
-    !topics.length ? null : h('select',{style:{width:'auto'}, onchange:e=>{S.topicSort=e.target.value; render();}},
+    !slides.length ? null : h('select',{style:{width:'auto'}, onchange:e=>{S.topicSort=e.target.value; render();}},
       h('option',{value:'freq', selected:S.topicSort==='freq'},'Önce sık sorulanlar'),
       h('option',{value:'order', selected:S.topicSort==='order'},'Slayt sırası')));
 
-  if(!topics.length) return h('div',{}, head, h('div',{class:'card empty'},
+  if(!slides.length) return h('div',{}, head, h('div',{class:'card empty'},
     h('h2',{},'Slayt yok'), h('p',{class:'muted'},'Ders slaytlarını yükle. Her konuyu kısa özet, ana maddeler ve kavram haritasına çevireyim.'),
     examOnly.length ? h('div',{}, h('div',{class:'small muted', style:{marginBottom:'6px'}},'Çıkmışlarda geçen konular:'),
       h('div',{class:'chips', style:{justifyContent:'center'}}, examOnly.map(t=>h('span',{class:'chip accent'}, `${t.name} ×${t.count}`)))) : null));
 
+  const nav = slides.length > 1 ? h('div',{class:'chips', style:{marginBottom:'4px'}},
+    slides.map((d,i)=>h('button',{class:'chip', style:{cursor:'pointer'}, onclick:()=>document.getElementById('slide-'+d.id)?.scrollIntoView({behavior:'smooth', block:'start'})},
+      `${i+1}. ${d.title}`))) : null;
+
   return h('div',{class:'grid'},
-    head,
-    ...sorted.map((t,i)=>{
-      const f = fm.get(norm(t.name));
-      const d = h('details',{class:'card topic', open: i<2},
-        h('summary',{}, h('span',{class:'nm'}, t.name), freqBadge(f?.count||0, maxN, f?.exams.size||0, totalExams),
-          t.pages && h('span',{class:'small muted'}, 's. '+t.pages)),
-        h('div',{class:'topic-body'},
-          h('div',{class:'tact'},
-            h('button',{class:'btn small', onclick:()=>askTopic(c, t)}, 'Anlamadığım yeri sor'),
-            h('button',{class:'btn small', onclick:()=>startQuiz(c, [t], 5, `Quiz: ${t.name}`)}, 'Bu konudan quiz (5 soru)')),
-          t.summary && h('p',{style:{margin:0,fontSize:'16px'}}, t.summary),
-          arr(t.visuals).length ? h('div',{class:'vis'}, arr(t.visuals).map(v=>h('figure',{},
-            h('img',{dataset:{path:v.path}, alt:v.caption||t.name, loading:'lazy', onclick:e=>lightbox(e.target.src, v.caption)}),
-            h('figcaption',{}, v.caption, h('span',{class:'muted'}, ` · s. ${v.page}`))))) : null,
-          str(t.diagram).trim() && h('div',{class:'diagram', dataset:{mermaid:str(t.diagram)}}, h('span',{class:'small muted'},'Harita çiziliyor…')),
-          arr(t.key_points).length ? h('div',{}, h('h3',{},'Ana noktalar'), h('ul',{class:'kp'}, arr(t.key_points).map(k=>h('li',{}, k)))) : null,
-          arr(t.terms).length ? h('div',{}, h('h3',{},'Kavramlar'), h('dl',{class:'terms'}, arr(t.terms).flatMap(x=>[h('dt',{}, x.term), h('dd',{}, x.def)]))) : null,
-          arr(t.formulas).length ? h('div',{}, h('h3',{},'Formüller'), arr(t.formulas).map(x=>h('span',{class:'formula'}, x))) : null,
-          f ? h('div',{}, h('h3',{},'Bu konudan çıkan sorular'),
-            ...courseQuestions(c.id).filter(q=>norm(q.topic)===norm(t.name)).slice(0,6).map(q=>h('div',{class:'pred', style:{marginBottom:'6px'}},
-              h('div',{class:'chips', style:{marginBottom:'4px'}}, h('span',{class:'chip'}, examLabel(q._doc)), q.qtype && h('span',{class:'chip'}, q.qtype), q.points!=null && h('span',{class:'chip'}, q.points+' puan')),
-              h('div',{class:'small'}, q.text)))) : null));
-      d.addEventListener('toggle', ()=>{ if(d.open) renderMermaid(d); });
-      return d;
+    head, nav,
+    ...slides.map((d,si)=>{
+      const list = sortTopics(arr(d.data?.topics));
+      const hits = list.reduce((s,t)=>s+(fm.get(norm(t.name))?.count||0),0);
+      return h('section',{class:'slidegroup', id:'slide-'+d.id},
+        h('div',{class:'sghead'},
+          h('div',{style:{flex:1, minWidth:0}},
+            h('h2',{style:{margin:0}}, `${si+1}. ${d.title}`),
+            h('div',{class:'small muted'}, [arr(d.data?.files).join(', '), `${list.length} konu`, d.data?.pages ? `${d.data.pages} sayfa` : '', totalExams ? `çıkmışlarda ${hits} soru` : ''].filter(Boolean).join(' · '))),
+          h('button',{class:'btn small', onclick:()=>startQuiz(c, list, 10, `Quiz: ${d.title}`)}, 'Bu slayttan quiz'),
+          h('button',{class:'btn small danger', onclick:()=>deleteDoc(d)}, 'Sil')),
+        h('div',{class:'grid'}, list.map((t,i)=>topicCard(c, t, si===slides.length-1 && i===0, fm, maxN, totalExams))));
     }),
     examOnly.length ? h('div',{class:'card'}, h('h3',{},'Slaytlarda bulunmayan ama çıkmışlarda geçen konular'),
-      h('div',{class:'chips'}, examOnly.map(t=>h('span',{class:'chip accent'}, `${t.name} ×${t.count}`)))) : null,
-    h('div',{class:'card'}, h('h3',{},'Yüklenen slaytlar'),
-      ...slides.map(d=>h('div',{class:'row', style:{padding:'6px 0', borderTop:'1px solid var(--line)'}},
-        h('span',{style:{flex:1}}, d.title, h('span',{class:'small muted'}, ` · ${arr(d.data?.topics).length} konu`)),
-        h('button',{class:'btn small', onclick:()=>startQuiz(c, arr(d.data?.topics), 10, `Quiz: ${d.title}`)}, 'Quiz'),
-        h('button',{class:'btn small danger', onclick:()=>deleteDoc(d)}, 'Sil')))));
+      h('div',{class:'chips'}, examOnly.map(t=>h('span',{class:'chip accent'}, `${t.name} ×${t.count}`)))) : null);
 }
 
 function viewExams(c){
