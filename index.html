@@ -340,8 +340,8 @@ async function updateCourse(id, patch){
 function modelScore(id){
   let s = parseFloat(id.match(/gemini-(\d+(?:\.\d+)?)/)?.[1] || 0) * 100;
   if(/flash/.test(id)) s += 50;
-  if(/lite/.test(id)) s -= 35;
-  if(/pro/.test(id)) s += 10;
+  if(/lite/.test(id)) s += 60;   // hızlı ve az yoğun: önce bunlar
+  if(/pro/.test(id)) s -= 50;    // pro modeller yavaş
   if(/preview|exp/.test(id)) s -= 5;
   if(/latest/.test(id)) s += 2;
   return s;
@@ -374,9 +374,18 @@ function parseJSON(text){
   return null;
 }
 let MODEL_LIST = null;
+const BUSY_MS = 10*60*1000;
+function busyMap(){ try { return JSON.parse(localStorage.getItem('da_busy')||'{}'); } catch { return {}; } }
+function markBusy(model){ try { const m = busyMap(); m[model] = Date.now(); localStorage.setItem('da_busy', JSON.stringify(m)); } catch {} }
+function rememberModel(model){ S.workingModel = model; try { localStorage.setItem('da_model', model); } catch {} }
 async function candidateModels(key){
   if(!MODEL_LIST) MODEL_LIST = (await listModels(key)).map(m=>m.id);
-  return [...new Set([S.workingModel, S.settings.model, ...MODEL_LIST].filter(Boolean))].slice(0,8);
+  let saved = null; try { saved = localStorage.getItem('da_model'); } catch {}
+  const all = [...new Set([S.settings.model, S.workingModel, saved, ...MODEL_LIST].filter(Boolean))];
+  const busy = busyMap(), now = Date.now();
+  const free = all.filter(m=>!(busy[m] && now-busy[m] < BUSY_MS));
+  const rest = all.filter(m=>!free.includes(m));
+  return [...free, ...rest].slice(0,8);
 }
 async function gemini(parts){
   const key = S.settings.gemini_key;
@@ -405,7 +414,7 @@ async function gemini(parts){
         if(!out) throw new Error(cand?.finishReason==='MAX_TOKENS'
           ? 'Cevap çok uzun olduğu için yarım kaldı. Dosyayı daha küçük parçalara bölerek dene.'
           : 'Gemini cevabı okunamadı, tekrar dene.');
-        S.workingModel = model;
+        rememberModel(model);
         return out;
       }
       const msg = await r.text();
@@ -414,8 +423,8 @@ async function gemini(parts){
       }
       lastErr = friendlyErr(r.status, msg);
       if(/geçersiz|çok büyük/.test(lastErr) || r.status===401 || r.status===403) throw new Error(lastErr);
-      if((r.status===503 || r.status===500) && attempt===0){ await sleep(2000); continue; }
-      break; // yoğun / kota / bulunamadı: sıradaki modele geç
+      if(r.status===503 || r.status===500 || r.status===429 || r.status===404) markBusy(model);
+      break; // yoğun / kota / bulunamadı: beklemeden sıradaki modele geç
     }
   }
   throw new Error(lastErr || 'Gemini şu an yanıt vermiyor, biraz sonra tekrar dene.');
@@ -589,10 +598,9 @@ function openSlideUpload(course){
       const imgs = files.filter(f=>!pdfs.includes(f));
       const jobs = [...pdfs.map(f=>[f]), ...(imgs.length?[imgs]:[])];
       const b = busy('Hazırlanıyor…');
-      let ok = 0, imgErr = null;
-      for (let i=0;i<jobs.length;i++){
-        const group = jobs[i];
-        b.update(`Slaytlar analiz ediliyor (${i+1}/${jobs.length}): ${group[0].name}`);
+      let ok = 0, imgErr = null, done = 0, next = 0;
+      const processJob = async (group)=>{
+        b.update(jobs.length>1 ? `Slaytlar analiz ediliyor (${done}/${jobs.length} bitti)…` : `Slaytlar analiz ediliyor: ${group[0].name}`);
         let pdf = null;
         try {
           const isPdf = (group[0].type||guessMime(group[0].name))==='application/pdf';
@@ -609,7 +617,7 @@ function openSlideUpload(course){
           const wanted = [...new Set(topics.flatMap(t=>arr(t.visuals).slice(0,3).map(v=>parseInt(v.page)).filter(n=>n>=1 && n<=maxPage)))].slice(0,40);
           const paths = {};
           for (let k=0;k<wanted.length;k++){
-            b.update(`Slayt görselleri hazırlanıyor (${k+1}/${wanted.length}): ${group[0].name}`);
+            if(jobs.length===1) b.update(`Slayt görselleri hazırlanıyor (${k+1}/${wanted.length})`);
             try {
               const n = wanted[k];
               const blob = isPdf ? await pdfPageToJpeg(pdf, n) : await imageToJpeg(group[n-1]);
@@ -624,7 +632,11 @@ function openSlideUpload(course){
           ok++;
         } catch(e){ toast(group[0].name+': '+e.message, true); }
         try { pdf?.destroy?.(); } catch {}
-      }
+        done++;
+        if(jobs.length>1) b.update(`Slaytlar analiz ediliyor (${done}/${jobs.length} bitti)…`);
+      };
+      const worker = async ()=>{ while(next < jobs.length){ const g = jobs[next++]; await processJob(g); } };
+      await Promise.all(Array.from({length:Math.min(2, jobs.length)}, worker));
       b.done();
       if(ok) toast(ok+' dosya analiz edildi.');
       if(imgErr) toast('Bazı slayt görselleri kaydedilemedi: '+imgErr, true);
@@ -1048,12 +1060,12 @@ function viewCourseSettings(c){
 
 function viewSettings(){
   const key = h('input',{type:'password', placeholder:'AQ.… ya da AIza…', value:S.settings.gemini_key||''});
-  const sel = h('select',{}, S.settings.model ? h('option',{value:S.settings.model}, S.settings.model) : h('option',{value:''},'Otomatik (en uygun Flash modeli)'));
+  const sel = h('select',{}, S.settings.model ? h('option',{value:S.settings.model}, S.settings.model) : h('option',{value:''},'Otomatik (en hızlı uygun model)'));
   const fetchModels = async ()=>{
     if(!key.value.trim()) return toast('Önce anahtarı yapıştır.', true);
     try {
       const ms = await listModels(key.value.trim());
-      sel.replaceChildren(h('option',{value:''},'Otomatik (en uygun Flash modeli)'), ...ms.map(m=>h('option',{value:m.id, selected:m.id===S.settings.model}, `${m.label} (${m.id})`)));
+      sel.replaceChildren(h('option',{value:''},'Otomatik (en hızlı uygun model)'), ...ms.map(m=>h('option',{value:m.id, selected:m.id===S.settings.model}, `${m.label} (${m.id})`)));
       toast(`Anahtar çalışıyor, ${ms.length} model bulundu.`);
     } catch(e){ toast(e.message, true); }
   };
