@@ -121,6 +121,32 @@ dl.terms dd{margin:0;color:var(--text-2)}
 .lb{cursor:zoom-out;gap:10px}
 .lb img{max-width:96vw;max-height:86vh;border-radius:8px;background:#fff}
 .lbcap{color:#fff;font-size:14px;text-align:center;max-width:90vw}
+.modal.sheet{max-width:680px}
+.chat{display:flex;flex-direction:column;gap:10px;max-height:55vh;overflow:auto;padding:4px 2px;margin-bottom:10px}
+.msg{padding:10px 14px;border-radius:14px;max-width:88%;line-height:1.55}
+.msg.me{align-self:flex-end;background:var(--accent);color:#fff;border-bottom-right-radius:4px;white-space:pre-wrap}
+.msg.ai{align-self:flex-start;background:var(--surface-2);border-bottom-left-radius:4px}
+.msg.ai p{margin:0 0 6px}
+.msg.ai p:last-child{margin-bottom:0}
+.msg.ai ul{margin:4px 0 6px;padding-left:18px}
+.msg.ai code{background:var(--surface);padding:1px 5px;border-radius:5px}
+.msg.errmsg{color:var(--bad)}
+.chatin{display:flex;gap:8px;align-items:flex-end}
+.chatin textarea{flex:1;resize:none;width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+.opts{display:grid;gap:8px;margin-top:12px}
+.opt{display:flex;gap:10px;align-items:flex-start;text-align:left;border:1px solid var(--line);background:var(--surface);border-radius:12px;padding:11px 14px;cursor:pointer;width:100%}
+.opt:hover:not(:disabled){background:var(--surface-2)}
+.opt .ol{font-weight:700;color:var(--text-2);min-width:16px}
+.opt.right{border-color:var(--good);background:color-mix(in oklab,var(--good) 14%,var(--surface))}
+.opt.wrong{border-color:var(--bad);background:color-mix(in oklab,var(--bad) 12%,var(--surface))}
+.opt:disabled{cursor:default}
+.exp{margin-top:12px;padding:10px 14px;border-radius:10px;background:var(--surface-2);font-size:14px}
+.qq{font-size:17px;margin:14px 0 0;line-height:1.45}
+.qbar{height:4px;background:var(--surface-2);border-radius:4px;margin-top:8px;overflow:hidden}
+.qbar div{height:100%;background:var(--accent)}
+.score{font-size:44px;font-weight:800}
+.center-small{text-align:center;padding:20px 0}
+.tact{display:flex;gap:8px;flex-wrap:wrap}
 /* questions */
 .q{border-top:1px solid var(--line);padding:12px 0;display:grid;grid-template-columns:44px 1fr;gap:10px}
 .q:first-child{border-top:0}
@@ -706,6 +732,183 @@ function openNewCourse(){
   setTimeout(()=>name.focus(), 50);
 }
 
+/* ---------- soru sor & quiz ---------- */
+async function geminiStream(contents, system, onText){
+  const key = S.settings.gemini_key;
+  if(!key) throw new Error('Önce Ayarlar\'dan Gemini anahtarını ekle.');
+  const models = await candidateModels(key);
+  let lastErr = '';
+  for (const model of models){
+    let r;
+    try {
+      r = await fetch(`${GBASE}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
+        method:'POST', headers:{'content-type':'application/json','x-goog-api-key':key},
+        body:JSON.stringify({contents, systemInstruction:{parts:[{text:system}]}, generationConfig:{temperature:0.4}})
+      });
+    } catch(e){ lastErr = 'Gemini\'ye bağlanılamadı: ' + e.message; continue; }
+    if(!r.ok){
+      const msg = await r.text();
+      lastErr = friendlyErr(r.status, msg);
+      if(/geçersiz/.test(lastErr) || r.status===401 || r.status===403) throw new Error(lastErr);
+      if([500,503,429,404].includes(r.status)) markBusy(model);
+      continue;
+    }
+    const reader = r.body.getReader(); const dec = new TextDecoder();
+    let buf = '', full = '';
+    while(true){
+      const {value, done} = await reader.read();
+      if(done) break;
+      buf += dec.decode(value, {stream:true});
+      let i;
+      while((i = buf.indexOf('\n')) >= 0){
+        const line = buf.slice(0,i).trim(); buf = buf.slice(i+1);
+        if(!line.startsWith('data:')) continue;
+        try {
+          const j = JSON.parse(line.slice(5));
+          const t = arr(j.candidates?.[0]?.content?.parts).filter(p=>!p.thought).map(p=>p.text||'').join('');
+          if(t){ full += t; onText(full); }
+        } catch {}
+      }
+    }
+    if(full){ rememberModel(model); return full; }
+    lastErr = 'Gemini boş cevap döndü.';
+  }
+  throw new Error(lastErr || 'Gemini şu an yanıt vermiyor, biraz sonra tekrar dene.');
+}
+function mdLite(text){
+  const esc = x=>x.replace(/[&<>"']/g, ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+  const inline = x=>x.replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/`([^`]+)`/g,'<code>$1</code>');
+  let html = '', inList = false;
+  for (const l of esc(text).split('\n')){
+    const m = l.match(/^\s*(?:[-*•]|\d+[.)])\s+(.*)/);
+    if(m){ if(!inList){ html += '<ul>'; inList = true; } html += '<li>'+inline(m[1])+'</li>'; }
+    else {
+      if(inList){ html += '</ul>'; inList = false; }
+      if(l.trim()) html += '<p>'+inline(l.replace(/^#+\s*/,''))+'</p>';
+    }
+  }
+  if(inList) html += '</ul>';
+  return html;
+}
+function sheet(title, body){
+  const ov = h('div',{class:'overlay'});
+  const close = ()=>ov.remove();
+  ov.append(h('div',{class:'modal sheet'},
+    h('div',{class:'row', style:{marginBottom:'12px', flexWrap:'nowrap'}}, h('h2',{style:{margin:0, flex:1}}, title),
+      h('button',{class:'ghost', onclick:close, 'aria-label':'Kapat', style:{fontSize:'20px'}}, '×')),
+    body));
+  ov.addEventListener('mousedown', e=>{ if(e.target===ov) close(); });
+  document.body.append(ov);
+  return close;
+}
+function topicContext(c, t){
+  const qs = courseQuestions(c.id).filter(q=>norm(q.topic)===norm(t.name)).slice(0,8)
+    .map(q=>({sinav:examLabel(q._doc), tip:q.qtype, soru:str(q.text).slice(0,300)}));
+  return {konu:t.name, ozet:t.summary, ana_noktalar:t.key_points, kavramlar:t.terms, formuller:t.formulas,
+    slayt_gorselleri:arr(t.visuals).map(v=>v.caption), cikmis_sorular:qs};
+}
+function openAsk(c, title, context, quick, autoText){
+  if(!needKey()) return;
+  const system = `Sen sabırlı ve samimi bir üniversite özel hocasısın. Ders: "${c.name}"${c.instructor?` (Hoca: ${c.instructor})`:''}.
+Öğrenci görsel öğreniyor ve uzun metin okumayı sevmiyor. Cevapların kısa ve sade Türkçe olsun: kısa maddeler, somut örnek, günlük hayattan benzetme kullan. Gerekirse adım adım anlat. En önemli kelimeleri **kalın** yaz. Başlık kullanma. Formülleri LaTeX ya da $ işareti kullanmadan düz metinle yaz (ör. V = I × R).
+Önce aşağıdaki bilgilere dayan; dersin genel bilgisini de kullanabilirsin ama emin olmadığın şeyi uydurma.
+Bağlam: ${JSON.stringify(context)}`;
+  const history = [];
+  const msgs = h('div',{class:'chat'});
+  const input = h('textarea',{rows:2, placeholder:'Anlamadığın yeri yaz… (Enter: gönder)'});
+  let sending = false;
+  const send = async text=>{
+    text = str(text).trim(); if(!text || sending) return;
+    sending = true; input.value = '';
+    msgs.append(h('div',{class:'msg me'}, text));
+    const ans = h('div',{class:'msg ai'}, h('span',{class:'muted'}, 'Yazıyor…'));
+    msgs.append(ans); msgs.scrollTop = msgs.scrollHeight;
+    history.push({role:'user', parts:[{text}]});
+    try {
+      const full = await geminiStream(history, system, t=>{ ans.innerHTML = mdLite(t); msgs.scrollTop = msgs.scrollHeight; });
+      history.push({role:'model', parts:[{text:full}]});
+    } catch(e){ ans.textContent = e.message; ans.classList.add('errmsg'); history.pop(); }
+    sending = false; input.focus();
+  };
+  input.addEventListener('keydown', e=>{ if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); send(input.value); } });
+  sheet(title, h('div',{},
+    msgs,
+    h('div',{class:'chips', style:{marginBottom:'8px'}}, quick.map(q=>h('button',{class:'chip', style:{cursor:'pointer'}, onclick:()=>send(q)}, q))),
+    h('div',{class:'chatin'}, input, h('button',{class:'btn primary', onclick:()=>send(input.value)}, 'Gönder'))));
+  if(autoText) send(autoText); else setTimeout(()=>input.focus(), 50);
+}
+function askTopic(c, t){
+  openAsk(c, t.name, topicContext(c, t),
+    ['Daha basit anlat','Bir örnekle anlat','Sınavda nasıl sorulur?','30 saniyelik özet']);
+}
+function askQuestion(c, q){
+  openAsk(c, `${examLabel(q._doc)} · Soru ${str(q.no)}`,
+    {soru:q.text, konu:q.topic, tip:q.qtype, puan:q.points, ipucu:q.hint,
+     konu_bilgisi: (()=>{ const t = courseTopics(c.id).find(x=>norm(x.name)===norm(q.topic)); return t ? topicContext(c,t) : null; })()},
+    ['Daha basit anlat','Bu konuyu nereden çalışmalıyım?','Benzer bir soru sor'],
+    'Bu soruyu adım adım çöz ve neden öyle olduğunu kısaca açıkla.');
+}
+function quizPrompt(c, topics, n){
+  return `Sen bu dersin hocası gibi soru hazırlayan bir sınav uzmanısın. Ders: "${c.name}"${c.instructor?` (Hoca: ${c.instructor})`:''}.
+Aşağıdaki konulardan ${n} soruluk çoktan seçmeli bir quiz hazırla. Konuda çıkmış sorular varsa hocanın tarzını ve odaklandığı noktaları taklit et.
+Kurallar: sade Türkçe; her soruda 4 şık; yanlış şıklar mantıklı görünsün ama kesin yanlış olsun; tek doğru cevap; kolay, orta ve zor karışık; konular arasında dengeli dağıt; doğru şıkkın yeri rastgele olsun.
+Konular: ${JSON.stringify(topics.map(t=>topicContext(c,t)))}
+SADECE şu JSON'u döndür:
+{"questions":[{"q":"soru metni","options":["şık","şık","şık","şık"],"answer":0,"explanation":"doğru cevabın nedeni, 1-2 kısa cümle","topic":"konu adı"}]}
+"answer" doğru şıkkın 0'dan başlayan sırasıdır.`;
+}
+async function startQuiz(c, topics, n, title){
+  if(!needKey()) return;
+  if(!topics.length) return toast('Quiz için önce slayt yükle.', true);
+  const body = h('div',{}, h('div',{class:'center-small muted'}, h('div',{class:'spin'}), 'Sorular hazırlanıyor…'));
+  const close = sheet(title, body);
+  let qs;
+  try {
+    const res = await gemini([{text:quizPrompt(c, topics, n)}]);
+    qs = arr(res.questions).map(q=>({...q, answer:parseInt(q.answer)}))
+      .filter(q=>str(q.q) && arr(q.options).length>=2 && q.answer>=0 && q.answer<q.options.length);
+    if(!qs.length) throw new Error('Quiz oluşturulamadı, tekrar dene.');
+  } catch(e){ body.replaceChildren(h('div',{class:'err'}, e.message)); return; }
+  let i = 0, score = 0; const wrong = [];
+  const finish = ()=>{
+    const pct = Math.round(score/qs.length*100);
+    const weak = [...new Set(wrong.map(q=>q.topic).filter(Boolean))];
+    body.replaceChildren(h('div',{class:'center-small'},
+      h('div',{class:'score'}, `${score}/${qs.length}`),
+      h('div',{class:'muted'}, pct>=80 ? 'Harika, bu kısım tamam!' : pct>=50 ? 'Fena değil, birkaç eksik var.' : 'Buraya biraz daha çalışmalısın.'),
+      weak.length ? h('div',{style:{marginTop:'14px'}}, h('div',{class:'small muted'}, 'Tekrar bakman gerekenler:'),
+        h('div',{class:'chips', style:{justifyContent:'center', marginTop:'6px'}}, weak.map(w=>h('span',{class:'chip accent'}, w)))) : null,
+      h('div',{class:'row', style:{justifyContent:'center', marginTop:'18px'}},
+        h('button',{class:'btn', onclick:close}, 'Kapat'),
+        h('button',{class:'btn primary', onclick:()=>{ close(); startQuiz(c, topics, n, title); }}, 'Yeni quiz'))));
+  };
+  const show = ()=>{
+    if(i >= qs.length) return finish();
+    const q = qs[i]; let answered = false;
+    const exp = h('div',{class:'exp', hidden:true}, q.explanation);
+    const nextBtn = h('button',{class:'btn primary', hidden:true, onclick:()=>{ i++; show(); }}, i===qs.length-1 ? 'Sonucu gör' : 'Sonraki soru');
+    const opts = q.options.map((o,k)=>h('button',{class:'opt', onclick:()=>{
+      if(answered) return; answered = true;
+      const ok = k===q.answer; if(ok) score++; else wrong.push(q);
+      opts.forEach((b,bi)=>{
+        if(bi===q.answer){ b.classList.add('right'); b.append(' ✓'); }
+        else if(bi===k){ b.classList.add('wrong'); b.append(' ✗'); }
+        b.disabled = true;
+      });
+      exp.prepend(h('strong',{}, ok ? 'Doğru! ' : 'Yanlış. '));
+      exp.hidden = false; nextBtn.hidden = false;
+    }}, h('span',{class:'ol'}, 'ABCDEF'[k]), h('span',{}, o)));
+    body.replaceChildren(
+      h('div',{class:'row small muted'}, `Soru ${i+1}/${qs.length}`, h('div',{class:'spacer'}), q.topic ? h('span',{class:'chip'}, q.topic) : null),
+      h('div',{class:'qbar'}, h('div',{style:{width:(i/qs.length*100)+'%'}})),
+      h('h3',{class:'qq'}, q.q),
+      h('div',{class:'opts'}, opts),
+      exp,
+      h('div',{style:{textAlign:'right', marginTop:'12px'}}, nextBtn));
+  };
+  show();
+}
+
 /* ---------- görünümler ---------- */
 function topbar(){
   return h('div',{class:'topbar'}, h('div',{class:'wrap'},
@@ -923,6 +1126,10 @@ function viewTopics(c){
 
   const head = h('div',{class:'row', style:{marginBottom:'14px'}},
     h('button',{class:'btn primary', onclick:()=>openSlideUpload(c)}, '+ Slayt yükle'),
+    topics.length ? h('button',{class:'btn', onclick:()=>{
+      const pick = topics.slice().sort((a,b)=>(fm.get(norm(b.name))?.count||0)-(fm.get(norm(a.name))?.count||0)).slice(0,6);
+      startQuiz(c, pick, 10, 'Karışık quiz: sık çıkan konular');
+    }}, 'Karışık quiz (10 soru)') : null,
     h('div',{class:'spacer'}),
     !topics.length ? null : h('select',{style:{width:'auto'}, onchange:e=>{S.topicSort=e.target.value; render();}},
       h('option',{value:'freq', selected:S.topicSort==='freq'},'Önce sık sorulanlar'),
@@ -941,6 +1148,9 @@ function viewTopics(c){
         h('summary',{}, h('span',{class:'nm'}, t.name), freqBadge(f?.count||0, maxN, f?.exams.size||0, totalExams),
           t.pages && h('span',{class:'small muted'}, 's. '+t.pages)),
         h('div',{class:'topic-body'},
+          h('div',{class:'tact'},
+            h('button',{class:'btn small', onclick:()=>askTopic(c, t)}, 'Anlamadığım yeri sor'),
+            h('button',{class:'btn small', onclick:()=>startQuiz(c, [t], 5, `Quiz: ${t.name}`)}, 'Bu konudan quiz (5 soru)')),
           t.summary && h('p',{style:{margin:0,fontSize:'16px'}}, t.summary),
           arr(t.visuals).length ? h('div',{class:'vis'}, arr(t.visuals).map(v=>h('figure',{},
             h('img',{dataset:{path:v.path}, alt:v.caption||t.name, loading:'lazy', onclick:e=>lightbox(e.target.src, v.caption)}),
@@ -961,6 +1171,7 @@ function viewTopics(c){
     h('div',{class:'card'}, h('h3',{},'Yüklenen slaytlar'),
       ...slides.map(d=>h('div',{class:'row', style:{padding:'6px 0', borderTop:'1px solid var(--line)'}},
         h('span',{style:{flex:1}}, d.title, h('span',{class:'small muted'}, ` · ${arr(d.data?.topics).length} konu`)),
+        h('button',{class:'btn small', onclick:()=>startQuiz(c, arr(d.data?.topics), 10, `Quiz: ${d.title}`)}, 'Quiz'),
         h('button',{class:'btn small danger', onclick:()=>deleteDoc(d)}, 'Sil')))));
 }
 
@@ -987,7 +1198,8 @@ function viewExams(c){
               q.difficulty && h('span',{class:'chip'}, q.difficulty),
               q.skill && h('span',{class:'chip'}, q.skill),
               q.points!=null && h('span',{class:'chip strong'}, q.points+' puan')),
-            q.hint && h('div',{class:'hint'}, 'İpucu: '+q.hint))))));
+            q.hint && h('div',{class:'hint'}, 'İpucu: '+q.hint),
+            h('button',{class:'btn small', style:{marginTop:'8px'}, onclick:()=>askQuestion(c, {...q, _doc:d})}, 'Çözümü anlat / soru sor'))))));
     }) : h('div',{class:'card empty'}, h('h2',{},'Henüz çıkmış yok'),
       h('p',{class:'muted'},'PDF ya da telefonla çektiğin sayfa fotoğraflarını yükleyebilirsin. El yazısı da okunur.')));
 }
