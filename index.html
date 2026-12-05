@@ -28,6 +28,7 @@
   }
 }
 *{box-sizing:border-box}
+[hidden]{display:none !important}
 html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 body{padding-bottom:env(safe-area-inset-bottom)}
 button,input,select,textarea{font:inherit;color:inherit}
@@ -892,16 +893,22 @@ const SOLVE_RULES = `Bir soruyu çözerken cevabı asla tek başına verme; çö
 **Sonuç:** net cevap. Çoktan seçmeliyse doğru şıkkı ve diğer şıkların neden yanlış olduğunu kısaca yaz.
 **Püf noktası:** bu tip sorularda dikkat edilecek şey ya da sık yapılan hata.
 Takip sorularında da aynı açıklayıcılıkla, adımları göstererek cevap ver.`;
-function openAsk(c, title, context, quick, autoText, autoParts, mode){
+const TUTOR_RULES = `Öğrenci bir soruyu ya da cevabı anlamadı; sana NEREDE takıldığını kendi cümleleriyle anlatacak.
+1) Önce onun takıldığı noktayı tek cümleyle kendi kelimelerinle tekrar et ("Yani şunu anlamadın: …").
+2) Sonra SADECE o noktaya odaklan: çok basit, adım adım, somut sayılı bir örnek ya da günlük hayattan benzetmeyle anlat. Gerekirse çözüm adımlarını numaralı (1., 2., 3.) ve her adımın nedeniyle göster.
+3) Öğrencinin seçtiği yanlış cevap varsa, onun neden mantıklı göründüğünü ve neden yanlış olduğunu açıkla.
+4) En sonda anlayıp anlamadığını kontrol etmek için tek, kısa bir kontrol sorusu sor.
+Öğrenci yine anlamazsa farklı bir yoldan (başka örnek, başka benzetme) anlat; aynı açıklamayı tekrarlama.`;
+function openAsk(c, title, context, quick, autoText, autoParts, mode, placeholder){
   if(!needKey()) return;
   const system = `Sen sabırlı ve samimi bir üniversite özel hocasısın. Ders: "${c.name}"${c.instructor?` (Hoca: ${c.instructor})`:''}.
 Öğrenci görsel öğreniyor ve uzun paragraf okumayı sevmiyor. Sade Türkçe, kısa maddeler, somut örnek ve günlük hayattan benzetme kullan. En önemli kelimeleri **kalın** yaz. # ile başlık kullanma. Formülleri LaTeX ya da $ işareti kullanmadan düz metinle yaz (ör. V = I × R).
-${mode==='solve' ? SOLVE_RULES : 'Cevapların kısa olsun; gerekirse adım adım anlat.'}
+${mode==='solve' ? SOLVE_RULES : mode==='tutor' ? TUTOR_RULES : 'Cevapların kısa olsun; gerekirse adım adım anlat.'}
 Önce aşağıdaki bilgilere dayan; dersin genel bilgisini de kullanabilirsin ama emin olmadığın şeyi uydurma.
 Bağlam: ${JSON.stringify(context)}`;
   const history = [];
   const msgs = h('div',{class:'chat'});
-  const input = h('textarea',{rows:2, placeholder:'Anlamadığın yeri yaz… (Enter: gönder)'});
+  const input = h('textarea',{rows:2, placeholder: placeholder || 'Anlamadığın yeri yaz… (Enter: gönder)'});
   let sending = false;
   const send = async (text, extraParts)=>{
     text = str(text).trim(); if(!text || sending) return;
@@ -985,6 +992,11 @@ function normQuiz(res){
       explanation: pickStr(x, 'explanation','aciklama','açıklama','neden'), topic: pickStr(x, 'topic','konu')};
   }).filter(q=>q.q && q.options.length>=2 && q.answer>=0 && q.answer<q.options.length);
 }
+function topicByName(c, name){ return courseTopics(c.id).find(t=>norm(t.name)===norm(name)) || null; }
+function explainMore(c, context, title, quick){
+  openAsk(c, title, context, quick, null, null, 'tutor',
+    'Neresini anlamadığını kendi cümlelerinle yaz… (ör. "neden 2\'ye bölüyoruz anlamadım")');
+}
 function cardsPrompt(c, topics){
   return `Ders: "${c.name}". Aşağıdaki konuyu/konuları öğrenciye çok hızlı öğretmek için soru-cevap kartları hazırla.
 Kurallar: ${topics.length>1 ? '12' : '8'} kart; kolaydan zora sırala (önce temel kavramlar, sonra ilişkiler, en son sınav tarzı sorular); çıkmışlarda sorulan noktaları mutlaka kapsa.
@@ -1022,7 +1034,10 @@ async function startCards(c, topics, title){
       const ans = h('div',{class:'fa', hidden:true}, card.a);
       const judge = h('div',{class:'row', hidden:true, style:{justifyContent:'center', marginTop:'14px'}},
         h('button',{class:'btn', onclick:()=>{ unknown.push(card); i++; show(); }}, 'Bilmiyordum'),
-        h('button',{class:'btn primary', onclick:()=>{ known++; i++; show(); }}, 'Biliyordum'));
+        h('button',{class:'btn primary', onclick:()=>{ known++; i++; show(); }}, 'Biliyordum'),
+        h('button',{class:'btn', onclick:()=>{ const t = topicByName(c, card.topic);
+          explainMore(c, {kart_sorusu:card.q, kart_cevabi:card.a, konu_bilgisi: t ? topicContext(c,t) : card.topic}, 'Bu kartı anlamadım',
+            ['Daha basit anlat','Bir örnekle anlat','Neden böyle?']); }}, 'Anlamadım, anlat'));
       const reveal = h('button',{class:'btn primary', style:{marginTop:'14px'}, onclick:()=>{ ans.hidden = false; judge.hidden = false; reveal.remove(); }}, 'Cevabı gör');
       body.replaceChildren(
         h('div',{class:'row small muted'}, `Kart ${i+1}/${list.length}`, h('div',{class:'spacer'}), card.topic ? h('span',{class:'chip'}, card.topic) : null),
@@ -1074,8 +1089,19 @@ async function startQuiz(c, topics, n, title){
     const q = qs[i]; let answered = false;
     const exp = h('div',{class:'exp', hidden:true}); exp.innerHTML = mdLite(str(q.explanation));
     const nextBtn = h('button',{class:'btn primary', hidden:true, onclick:()=>{ i++; show(); }}, i===qs.length-1 ? 'Sonucu gör' : 'Sonraki soru');
+    let picked = -1;
+    const L = k=>'ABCDEF'[k]+') '+q.options[k];
+    const helpBtn = h('button',{class:'btn', hidden:true, onclick:()=>{
+      const t = topicByName(c, q.topic);
+      explainMore(c, {quiz_sorusu:q.q, siklar:q.options.map((_,k)=>L(k)), dogru_cevap:L(q.answer),
+        ogrencinin_cevabi: picked>=0 ? L(picked) : null, ogrenci_dogru_mu: picked===q.answer,
+        verilen_aciklama:q.explanation, konu_bilgisi: t ? topicContext(c,t) : q.topic},
+        'Bu soruyu anlamadım',
+        picked!==q.answer ? ['Neden benim şıkkım yanlış?','Çözümü daha basit anlat','Bu konuyu baştan anlat','Benzer bir soru sor']
+                          : ['Doğru yaptım ama nedenini bilmiyorum','Çözümü daha basit anlat','Benzer bir soru sor']);
+    }}, 'Anlamadım, bana anlat');
     const opts = q.options.map((o,k)=>h('button',{class:'opt', onclick:()=>{
-      if(answered) return; answered = true;
+      if(answered) return; answered = true; picked = k;
       const ok = k===q.answer; if(ok) score++; else wrong.push(q);
       opts.forEach((b,bi)=>{
         if(bi===q.answer){ b.classList.add('right'); b.append(' ✓'); }
@@ -1083,7 +1109,7 @@ async function startQuiz(c, topics, n, title){
         b.disabled = true;
       });
       exp.prepend(h('strong',{}, ok ? 'Doğru! ' : 'Yanlış. '));
-      exp.hidden = false; nextBtn.hidden = false;
+      exp.hidden = false; nextBtn.hidden = false; helpBtn.hidden = false;
     }}, h('span',{class:'ol'}, 'ABCDEF'[k]), h('span',{}, o)));
     body.replaceChildren(
       h('div',{class:'row small muted'}, `Soru ${i+1}/${qs.length}`, h('div',{class:'spacer'}), q.topic ? h('span',{class:'chip'}, q.topic) : null),
@@ -1091,7 +1117,7 @@ async function startQuiz(c, topics, n, title){
       h('h3',{class:'qq'}, q.q),
       h('div',{class:'opts'}, opts),
       exp,
-      h('div',{style:{textAlign:'right', marginTop:'12px'}}, nextBtn));
+      h('div',{class:'row', style:{justifyContent:'flex-end', marginTop:'12px'}}, helpBtn, nextBtn));
   };
   show();
 }
