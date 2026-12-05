@@ -956,6 +956,82 @@ function askQuestion(c, q){
     ['Sadece matematiğini göster','Bu adımı anlamadım, daha basit anlat','Benzer bir soru sor'],
     'Bu soruyu çöz. Çözümün nasıl yapıldığını adım adım, her adımın nedeniyle birlikte anlat.', null, 'solve');
 }
+function topicPastQs(c, names){
+  const set = new Set(names.map(norm));
+  return courseQuestions(c.id).filter(q=>set.has(norm(q.topic)));
+}
+const solKey = q=>`da_sol_${q._doc?.id}_${str(q.no)}`;
+function practicePast(c, qs, title){
+  if(!needKey()) return;
+  if(!qs.length) return toast('Bu konuda çıkmış soru yok.', true);
+  let i = 0;
+  const body = h('div',{});
+  sheet(title, body);
+  const system = `Sen sabırlı bir üniversite özel hocasısın. Ders: "${c.name}"${c.instructor?` (Hoca: ${c.instructor})`:''}.
+Öğrenci hocanın geçmiş sınav sorularını çözerek çalışıyor. Selamlama ve övgü yazma; doğrudan konuya gir. Sade Türkçe, kısa maddeler, önemli kelimeler **kalın**. # ile başlık kullanma. Formülleri LaTeX ya da $ olmadan düz metinle yaz (ör. V = I × R).
+${SOLVE_RULES}
+Öğrenci kendi cevabını yazdıysa en başa **Senin cevabın:** başlığıyla cevabın doğru, kısmen doğru ya da yanlış olduğunu ve nedenini tek-iki cümleyle yaz; sınavda kaç puan alırdı tahmin et (soru puanı biliniyorsa). Sonra çözüme geç.
+Hocanın bu soruda neyi ölçtüğünü **Hoca ne ölçüyor?** başlığıyla en sonda tek cümleyle yaz.`;
+  const render = ()=>{
+    const q = qs[i];
+    const t = courseTopics(c.id).find(x=>norm(x.name)===norm(q.topic));
+    const ctx = {soru:q.text, konu:q.topic, tip:q.qtype, puan:q.points, ipucu:q.hint, konu_bilgisi: t ? topicContext(c, t) : null};
+    const ans = h('textarea',{rows:3, placeholder:'Önce kendin çözmeyi dene, cevabını buraya yaz (isteğe bağlı)…',
+      style:{width:'100%', padding:'9px 11px', border:'1px solid var(--line)', borderRadius:'10px', background:'var(--surface)', resize:'vertical'}});
+    const out = h('div',{class:'msg ai', hidden:true, style:{maxWidth:'100%', marginTop:'12px'}});
+    const after = h('div',{class:'row', hidden:true, style:{marginTop:'10px'}});
+    const hintBox = h('div',{class:'hint', hidden:true}, 'İpucu: '+str(q.hint));
+    const hintBtn = q.hint ? h('button',{class:'btn small', onclick:()=>{ hintBox.hidden = false; hintBtn.hidden = true; }}, 'İpucu göster') : null;
+    const show = (text)=>{
+      out.hidden = false; out.innerHTML = mdLite(text);
+      after.replaceChildren(
+        h('button',{class:'btn small primary', onclick:()=>explainMore(c, {...ctx, cozum:text, ogrencinin_cevabi:ans.value.trim()||undefined}, 'Anlamadım: '+examLabel(q._doc)+' S'+str(q.no),
+          ['Sadece matematiğini göster','Bu adımı anlamadım','Benzer bir soru sor'])}, 'Anlamadım, bana anlat'),
+        h('button',{class:'btn small', onclick:()=>{ try { localStorage.removeItem(solKey(q)); } catch {} solve(true); }}, 'Yeniden çöz'));
+      after.hidden = false;
+    };
+    const solve = async (force)=>{
+      const mine = ans.value.trim();
+      let cached = null; try { cached = localStorage.getItem(solKey(q)); } catch {}
+      if(cached && !mine && !force) return show(cached);
+      solveBtn.disabled = true; out.hidden = false; after.hidden = true;
+      out.replaceChildren(h('span',{class:'muted'}, 'Çözülüyor…'));
+      const prompt = `Bu sınav sorusunu çöz. Çözümün nasıl yapıldığını adım adım, her adımın nedeniyle anlat.
+Soru bilgisi: ${JSON.stringify(ctx)}${mine ? `\nÖğrencinin cevabı: ${mine}` : ''}`;
+      try {
+        const full = await geminiStream([{role:'user', parts:[{text:prompt}]}], system, txt=>{ out.innerHTML = mdLite(txt); });
+        if(!mine) try { localStorage.setItem(solKey(q), full); } catch {}
+        show(full);
+      } catch(e){ out.textContent = e.message; out.classList.add('errmsg'); }
+      solveBtn.disabled = false;
+    };
+    const solveBtn = h('button',{class:'btn primary', onclick:()=>solve(false)}, 'Çözümü göster');
+    body.replaceChildren(
+      h('div',{class:'row', style:{marginBottom:'8px'}},
+        h('span',{class:'small muted', style:{flex:1}}, `Soru ${i+1}/${qs.length}`),
+        h('span',{class:'chip'}, examLabel(q._doc)), h('span',{class:'chip'}, 'S'+str(q.no)),
+        q.qtype && h('span',{class:'chip'}, q.qtype), q.points!=null && h('span',{class:'chip strong'}, q.points+' puan')),
+      q.topic && h('div',{class:'chips', style:{marginBottom:'6px'}}, h('span',{class:'chip accent'}, q.topic), q.difficulty && h('span',{class:'chip'}, q.difficulty)),
+      h('div',{style:{fontSize:'17px', fontWeight:600, whiteSpace:'pre-wrap', margin:'4px 0 12px'}}, q.text),
+      hintBox, ans,
+      h('div',{class:'row', style:{marginTop:'10px'}}, solveBtn, hintBtn),
+      out, after,
+      h('div',{class:'row', style:{marginTop:'16px', borderTop:'1px solid var(--line)', paddingTop:'12px'}},
+        h('button',{class:'btn', disabled:i===0, onclick:()=>{ i--; render(); }}, '← Önceki'),
+        h('span',{style:{flex:1}}),
+        i < qs.length-1 ? h('button',{class:'btn primary', onclick:()=>{ i++; render(); }}, 'Sonraki soru →')
+          : h('button',{class:'btn primary', onclick:()=>{
+              const ts = [...new Set(qs.map(x=>norm(x.topic)))].map(n=>courseTopics(c.id).find(t=>norm(t.name)===n)).filter(Boolean);
+              body.replaceChildren(h('div',{class:'center-small'},
+                h('h2',{}, 'Bitti 🎉'), h('p',{class:'muted'}, `${qs.length} çıkmış soruyu çalıştın.`),
+                h('div',{class:'row', style:{justifyContent:'center'}},
+                  h('button',{class:'btn', onclick:()=>{ i = 0; render(); }}, 'Baştan çöz'),
+                  ts.length ? h('button',{class:'btn primary', onclick:()=>startQuiz(c, ts, 5, 'Quiz: '+title.replace(/^Çıkmışlar: /,''))}, 'Benzer yeni sorularla quiz') : null)));
+            }}, 'Bitir')));
+    setTimeout(()=>ans.focus(), 50);
+  };
+  render();
+}
 function openSolver(c){
   if(!needKey()) return;
   const fp = filePicker('image/*', true, 'Sorunun fotoğrafını çek ya da seç (isteğe bağlı)');
@@ -1668,7 +1744,8 @@ function topicCard(c, t, open, fm, maxN, totalExams){
       h('div',{class:'tact'},
         h('button',{class:'btn small primary', onclick:()=>startCards(c, [t], `Soru-cevap: ${t.name}`)}, 'Soru-cevapla öğren'),
         h('button',{class:'btn small', onclick:()=>askTopic(c, t)}, 'Anlamadığım yeri sor'),
-        h('button',{class:'btn small', onclick:()=>startQuiz(c, [t], 5, `Quiz: ${t.name}`)}, 'Bu konudan quiz (5 soru)')),
+        h('button',{class:'btn small', onclick:()=>startQuiz(c, [t], 5, `Quiz: ${t.name}`)}, 'Bu konudan quiz (5 soru)'),
+        f ? h('button',{class:'btn small', onclick:()=>practicePast(c, topicPastQs(c, [t.name]), `Çıkmışlar: ${t.name}`)}, `Çıkmış soruları çöz (${f.count})`) : null),
       t.summary && h('p',{style:{margin:0,fontSize:'16px'}}, t.summary),
       arr(t.visuals).length ? h('div',{class:'vis'}, arr(t.visuals).map(v=>h('figure',{},
         h('img',{dataset:{path:v.path}, alt:v.caption||t.name, loading:'lazy', onclick:e=>lightbox(e.target.src, v.caption)}),
@@ -1729,11 +1806,13 @@ function viewTopics(c){
             h('div',{class:'small muted'}, [arr(d.data?.files).join(', '), `${list.length} konu`, d.data?.pages ? `${d.data.pages} sayfa` : '', totalExams ? `çıkmışlarda ${hits} soru` : ''].filter(Boolean).join(' · '))),
           h('button',{class:'btn small', onclick:()=>startCards(c, list, `Soru-cevap: ${d.title}`)}, 'Soru-cevapla öğren'),
           h('button',{class:'btn small', onclick:()=>startQuiz(c, list, 10, `Quiz: ${d.title}`)}, 'Bu slayttan quiz'),
+          hits ? h('button',{class:'btn small', onclick:()=>practicePast(c, topicPastQs(c, list.map(t=>t.name)), `Çıkmışlar: ${d.title}`)}, `Çıkmışlarını çöz (${hits})`) : null,
           h('button',{class:'btn small danger', onclick:()=>deleteDoc(d)}, 'Sil')),
         h('div',{class:'grid'}, list.map((t,i)=>topicCard(c, t, si===slides.length-1 && i===0, fm, maxN, totalExams))));
     }),
     examOnly.length ? h('div',{class:'card'}, h('h3',{},'Slaytlarda bulunmayan ama çıkmışlarda geçen konular'),
-      h('div',{class:'chips'}, examOnly.map(t=>h('span',{class:'chip accent'}, `${t.name} ×${t.count}`)))) : null);
+      h('div',{class:'small muted', style:{marginBottom:'6px'}}, 'Çözmek için konuya dokun.'),
+      h('div',{class:'chips'}, examOnly.map(t=>h('button',{class:'chip accent', style:{cursor:'pointer'}, onclick:()=>practicePast(c, topicPastQs(c, [t.name]), `Çıkmışlar: ${t.name}`)}, `${t.name} ×${t.count} · çöz`)))) : null);
 }
 
 function viewExams(c){
@@ -1748,6 +1827,7 @@ function viewExams(c){
       return h('details',{class:'card exam'},
         h('summary',{}, h('strong',{style:{fontSize:'16px'}}, examLabel(d)),
           h('span',{class:'small muted', style:{flex:1}}, `${qs.length} soru${pts?` · ${pts} puan`:''}${d.title?` · ${d.title}`:''}`),
+          qs.length ? h('button',{class:'btn small primary', onclick:e=>{e.preventDefault(); practicePast(c, qs.map(q=>({...q, _doc:d})), `Çöz: ${examLabel(d)}`);}}, 'Bu sınavı çöz') : null,
           h('button',{class:'btn small', onclick:e=>{e.preventDefault(); editExam(d);}}, 'Düzenle'),
           h('button',{class:'btn small danger', onclick:e=>{e.preventDefault(); deleteDoc(d);}}, 'Sil')),
         h('div',{}, qs.map(q=>h('div',{class:'q'},
