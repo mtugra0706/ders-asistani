@@ -1319,11 +1319,12 @@ async function startCards(c, topics, title){
   run(cards);
 }
 function qTokens(v){ return new Set(simpTxt(v).split(' ').filter(w=>w.length>2)); }
-function similarQ(a, b){
-  const A = qTokens(a), B = qTokens(b); if(!A.size || !B.size) return false;
+function simQ(a, b){
+  const A = qTokens(a), B = qTokens(b); if(!A.size || !B.size) return 0;
   let inter = 0; for (const w of A) if(B.has(w)) inter++;
-  return inter / Math.min(A.size, B.size) >= 0.7;
+  return inter / Math.min(A.size, B.size);
 }
+function similarQ(a, b){ return simQ(a, b) >= 0.7; }
 const qKey = q=>q.type==='match' ? `${q.q} ${q.pairs.map(p=>p.left+' '+p.right).join(' ')}` : q.type==='fill' ? `${q.q} ${q.answer}` : q.q;
 function loadQHist(cid){ try { return JSON.parse(localStorage.getItem('da_qhist_'+cid)) || []; } catch { return []; } }
 function saveQHist(cid, list){ try { localStorage.setItem('da_qhist_'+cid, JSON.stringify(list.slice(-250))); } catch {} }
@@ -1349,7 +1350,7 @@ function quizPrompt(c, topics, n, avoid=[], counts={}, figs=[]){
     ? {konu:t.name, slayt_yok:true, cikmis_sorular:topicPastQs(c, [t.name]).slice(0,10).map(q=>({tip:q.qtype, soru:str(q.text).slice(0,300), secenekler:qOpts(q).length ? qOpts(q) : undefined}))}
     : {konu:t.name, ozet:t.summary, ana_noktalar:t.key_points, kavramlar:t.terms, formuller:t.formulas});
   const examOnlyTxt = topics.some(t=>t._exam) ? `
-SLAYTI OLMAYAN KONULAR ("slayt_yok": true): Bu konular için içerik olarak "cikmis_sorular" verildi. Bu sorulardaki kavramlardan, ilgili konunun üniversite düzeyindeki genel bilgisinden yola çıkarak hocanın tarzında YENİ sorular üret: aynı kavramları farklı açılardan sor, yakın/ilişkili kavramlara da genişlet. Çıkmış soruların aynısını ya da sadece kelimesi değişmiş halini sorma. Emin olmadığın bilgiyi uydurma.` : '';
+SLAYTI OLMAYAN KONULAR ("slayt_yok": true): Bu konular için içerik olarak "cikmis_sorular" verildi. Bu sorulardaki kavramlardan, ilgili konunun üniversite düzeyindeki genel bilgisinden yola çıkarak hocanın tarzında YENİ sorular üret: aynı kavramları farklı açılardan sor, yakın/ilişkili kavramlara da genişlet. Hesap problemlerinde sayısal değerleri değiştir ya da farklı bir büyüklük sor. Çıkmış soruların aynısını ya da sadece kelimesi değişmiş halini sorma. Emin olmadığın bilgiyi uydurma.` : '';
   const avoidTxt = avoid.length ? `
 DAHA ÖNCE SORULANLAR: Aşağıdaki soruları ve benzerlerini KESİNLİKLE tekrar sorma. Aynı bilgiyi farklı kelimelerle de sorma. Bunların yerine konuların başka alt başlıklarından, başka kavramlardan ve başka açılardan (tanım, neden-sonuç, karşılaştırma, uygulama, hesap, örnek) yeni sorular üret.
 ${JSON.stringify(avoid.map(x=>str(x).slice(0,140)))}
@@ -1361,7 +1362,7 @@ TARZ: "hoca_tarzi" listesi SADECE hocanın soru sorma tarzını (dil, zorluk, ay
 ${(()=>{ const mix = styleMix(c, topics); const nm = {mcq:'çoktan seçmeli (mcq)', fill:'boşluk doldurma (fill)', match:'eşleştirme (match)', calc:'sayısal hesap problemi (calc)', open:'açık uçlu / kısa cevaplı (open)'};
   return mix ? `SORU TİPLERİ: Hocanın çıkmışlarındaki tip dağılımına uy: ${Object.entries(mix).map(([k,v])=>`${nm[k]} %${v}`).join(', ')}. Çıkmışlarda nasıl soruluyorsa öyle sor: hesap problemi soruluyorsa yeni soru da sayılar verilmiş, hesaplanacak bir problem (calc) olsun; sayısal soruyu ASLA sözel/kavram sorusuna ya da boşluk doldurmaya çevirme. Hesap problemlerinde değerleri, birimleri ve zorluğu çıkmışlardaki gibi seç.`
     : 'SORU TİPLERİ karışık olsun: yaklaşık yarısı çoktan seçmeli (4 şık), dörtte biri boşluk doldurma, dörtte biri eşleştirme. Tipler arka arkaya aynı gelmesin.'; })()}
-${figs.length ? `ŞEKİLLER: Aşağıdaki "sekilli_cikmislar" listesindeki soruların kağıttaki görüntüleri ekte, sırayla (F1, F2, ...). Bir yeni soru bu şekillerden birini kullanacaksa "figure":"F1" gibi yaz; öğrenciye o görüntü aynen gösterilecek. Şekli kullanan soruda şekildeki geometri, yönler ve şeklin üzerinde yazan değerler AYNEN geçerlidir, onlarla çelişen değer verme; sadece metinde verilen değerleri ya da sorulan büyüklüğü değiştirerek yeni soru üret. Şekle ihtiyaç duyan ama listedeki bir şekli kullanamayan soru üretme.
+${figs.length ? `ŞEKİLLER: Aşağıdaki "sekilli_cikmislar" listesindeki soruların kağıttaki görüntüleri ekte, sırayla (F1, F2, ...). Bir yeni soru bu şekillerden birini kullanacaksa "figure":"F1" gibi yaz; öğrenciye o görüntü aynen gösterilecek. Şekli kullanan soruda şekildeki geometri, yönler ve şeklin üzerinde yazan değerler AYNEN geçerlidir, onlarla çelişen değer verme; sadece metinde verilen değerleri ya da sorulan büyüklüğü değiştirerek yeni soru üret. Şekildeki değerler sabit olduğu için çıkmıştaki soruyu aynen sorma: aynı şekil üzerinden FARKLI bir büyüklük sor (ör. ivme yerine normal kuvvet, belli bir yolu alma süresi, hız, enerji) ya da metinde ek bir veri ver. Şekle ihtiyaç duyan ama listedeki bir şekli kullanamayan soru üretme.
 sekilli_cikmislar: ${JSON.stringify(figs.map(({path, ...x})=>x))}` : 'Şekil, grafik ya da çizim gerektiren soru üretme; soru metni tek başına yeterli olsun.'}
 Kurallar: sade Türkçe; çoktan seçmelide yanlış şıklar mantıklı görünsün ama kesin yanlış olsun, doğru şıkkın yeri rastgele olsun; boşluk doldurmada boşluğu ____ ile göster ve cevap 1-3 kelime olsun; eşleştirmede 3-5 çift olsun ve sağ taraflar birbirine çok benzemesin; kolay, orta, zor karışık. LaTeX kullanma.
 Konular: ${JSON.stringify(ctx)}
@@ -1393,6 +1394,7 @@ async function startQuiz(c, topics, n, title){
     const figParts = (await Promise.all(figs.map(f=>pathToPart(f.path))));
     const okFigs = figs.filter((_,k)=>figParts[k]);
     const figMap = Object.fromEntries(okFigs.map(f=>[f.id, f.path]));
+    const pastTexts = topicPastQs(c, topics.map(t=>t.name)).map(q=>str(q.text));
     for (let attempt=0; attempt<3 && qs.length < n; attempt++){
       const avoid = [...relevant.map(x=>x.q), ...qs.map(qKey)];
       const res = await gemini([{text:quizPrompt(c, topics, n - qs.length + (attempt ? 2 : 0), avoid, counts, okFigs)}, ...figParts.filter(Boolean)],
@@ -1402,6 +1404,7 @@ async function startQuiz(c, topics, n, title){
         if(qs.length >= n) break;
         const k = qKey(q);
         if(avoid.some(a=>similarQ(a, k)) || qs.some(x=>similarQ(qKey(x), k))) continue;
+        if(pastTexts.some(p=>simQ(p, q.q) >= (q.figPath ? 0.9 : 0.7))) continue;
         qs.push(q);
       }
     }
