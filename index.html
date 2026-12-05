@@ -1183,7 +1183,7 @@ SADECE şu JSON'u döndür: {"cards":[{"q":"soru","a":"kısa cevap","topic":"kon
 }
 async function startCards(c, topics, title){
   if(!needKey()) return;
-  if(!topics.length) return toast('Önce slayt yükle.', true);
+  if(!topics.length) return toast('Önce slayt ya da çıkmış yükle.', true);
   const body = h('div',{}, h('div',{class:'center-small muted'}, h('div',{class:'spin'}), 'Kartlar hazırlanıyor…'));
   const close = sheet(title, body);
   let cards;
@@ -1237,13 +1237,17 @@ function loadQHist(cid){ try { return JSON.parse(localStorage.getItem('da_qhist_
 function saveQHist(cid, list){ try { localStorage.setItem('da_qhist_'+cid, JSON.stringify(list.slice(-250))); } catch {} }
 function quizPrompt(c, topics, n, avoid=[], counts={}){
   const style = courseQuestions(c.id).slice(-12).map(q=>({tip:q.qtype, soru:str(q.text).slice(0,220)}));
-  const ctx = topics.map(t=>({konu:t.name, ozet:t.summary, ana_noktalar:t.key_points, kavramlar:t.terms, formuller:t.formulas}));
+  const ctx = topics.map(t=>t._exam
+    ? {konu:t.name, slayt_yok:true, cikmis_sorular:topicPastQs(c, [t.name]).slice(0,10).map(q=>({tip:q.qtype, soru:str(q.text).slice(0,300), secenekler:qOpts(q).length ? qOpts(q) : undefined}))}
+    : {konu:t.name, ozet:t.summary, ana_noktalar:t.key_points, kavramlar:t.terms, formuller:t.formulas});
+  const examOnlyTxt = topics.some(t=>t._exam) ? `
+SLAYTI OLMAYAN KONULAR ("slayt_yok": true): Bu konular için içerik olarak "cikmis_sorular" verildi. Bu sorulardaki kavramlardan, ilgili konunun üniversite düzeyindeki genel bilgisinden yola çıkarak hocanın tarzında YENİ sorular üret: aynı kavramları farklı açılardan sor, yakın/ilişkili kavramlara da genişlet. Çıkmış soruların aynısını ya da sadece kelimesi değişmiş halini sorma. Emin olmadığın bilgiyi uydurma.` : '';
   const avoidTxt = avoid.length ? `
 DAHA ÖNCE SORULANLAR: Aşağıdaki soruları ve benzerlerini KESİNLİKLE tekrar sorma. Aynı bilgiyi farklı kelimelerle de sorma. Bunların yerine konuların başka alt başlıklarından, başka kavramlardan ve başka açılardan (tanım, neden-sonuç, karşılaştırma, uygulama, hesap, örnek) yeni sorular üret.
 ${JSON.stringify(avoid.map(x=>str(x).slice(0,140)))}
 Daha önce soru sayısı (konu: kaç soru sorulduğu): ${JSON.stringify(counts)}. Az sorulan konulara ve henüz değinilmemiş ana noktalara ağırlık ver.` : '';
   return `Sen bu dersin hocası gibi soru hazırlayan bir sınav uzmanısın. Ders: "${c.name}"${c.instructor?` (Hoca: ${c.instructor})`:''}.
-${n} soruluk bir quiz hazırla.${avoidTxt}
+${n} soruluk bir quiz hazırla.${examOnlyTxt}${avoidTxt}
 KAPSAM: Soruları aşağıdaki konuların TAMAMINA dengeli dağıt. Çıkmışlarda hiç sorulmamış konulardan ve ayrıntılardan da mutlaka sor; sadece daha önce sorulan noktalara odaklanma.${topics.length<=n ? ' Her konudan en az bir soru olsun.' : ''}
 TARZ: "hoca_tarzi" listesi SADECE hocanın soru sorma tarzını (dil, zorluk, ayrıntı düzeyi, hesap mı yorum mu) anlaman içindir. Bu soruların içeriğini tekrar sorma.${style.length ? '' : ' (Liste boşsa standart üniversite sınavı tarzında sor.)'}
 SORU TİPLERİ karışık olsun: yaklaşık yarısı çoktan seçmeli (4 şık), dörtte biri boşluk doldurma, dörtte biri eşleştirme. Tipler arka arkaya aynı gelmesin.
@@ -1260,7 +1264,7 @@ SADECE şu JSON'u döndür:
 }
 async function startQuiz(c, topics, n, title){
   if(!needKey()) return;
-  if(!topics.length) return toast('Quiz için önce slayt yükle.', true);
+  if(!topics.length) return toast('Quiz için önce slayt ya da çıkmış yükle.', true);
   const body = h('div',{}, h('div',{class:'center-small muted'}, h('div',{class:'spin'}), 'Sorular hazırlanıyor…'));
   const close = sheet(title, body);
   let qs = [];
@@ -1821,6 +1825,23 @@ function topicCard(c, t, open, fm, maxN, totalExams){
   return d;
 }
 
+function examTopic(name){ return {name, summary:'', key_points:[], terms:[], formulas:[], visuals:[], _exam:true}; }
+function examTopicCard(c, f, maxN, totalExams, open){
+  const t = examTopic(f.name);
+  const qs = topicPastQs(c, [f.name]);
+  return h('details',{class:'card topic', open},
+    h('summary',{}, h('span',{class:'nm'}, f.name), freqBadge(f.count, maxN, f.exams.size, totalExams), h('span',{class:'small muted'}, 'çıkmışlardan')),
+    h('div',{class:'topic-body'},
+      h('div',{class:'tact'},
+        h('button',{class:'btn small primary', onclick:()=>practicePast(c, qs, `Çıkmışlar: ${f.name}`)}, `Çıkmış soruları çöz (${qs.length})`),
+        h('button',{class:'btn small', onclick:()=>startQuiz(c, [t], 5, `Çıkmış tarzı: ${f.name}`)}, 'Çıkmış tarzı yeni sorular (5)'),
+        h('button',{class:'btn small', onclick:()=>startCards(c, [t], `Soru-cevap: ${f.name}`)}, 'Soru-cevapla öğren'),
+        h('button',{class:'btn small', onclick:()=>askTopic(c, t)}, 'Anlamadığım yeri sor')),
+      h('div',{}, h('h3',{},'Bu konudan çıkan sorular'),
+        ...qs.slice(0,6).map(q=>h('div',{class:'pred', style:{marginBottom:'6px'}},
+          h('div',{class:'chips', style:{marginBottom:'4px'}}, h('span',{class:'chip'}, examLabel(q._doc)), q.qtype && h('span',{class:'chip'}, q.qtype), q.points!=null && h('span',{class:'chip'}, q.points+' puan')),
+          h('div',{class:'small'}, q.text))))));
+}
 function viewTopics(c){
   const topics = courseTopics(c.id);
   const fm = topicFreq(c.id);
@@ -1833,21 +1854,26 @@ function viewTopics(c){
     ? ((fm.get(norm(b.t.name))?.count||0) - (fm.get(norm(a.t.name))?.count||0)) || a.i-b.i
     : a.i-b.i).map(x=>x.t);
 
+  const allQs = courseQuestions(c.id);
+  const quizPool = [...topics, ...examOnly.map(f=>examTopic(f.name))];
   const head = h('div',{class:'row', style:{marginBottom:'6px'}},
     h('button',{class:'btn primary', onclick:()=>openSlideUpload(c)}, '+ Slayt yükle'),
-    topics.length ? h('button',{class:'btn', onclick:()=>{
-      const pick = topics.length > 10 ? shuffle(topics).slice(0,10) : topics;
-      startQuiz(c, pick, 10, 'Karışık quiz: tüm konular');
-    }}, 'Karışık quiz (10 soru)') : null,
+    quizPool.length ? h('button',{class:'btn', onclick:()=>{
+      const pick = quizPool.length > 10 ? shuffle(quizPool).slice(0,10) : quizPool;
+      startQuiz(c, pick, 10, slides.length ? 'Karışık quiz: tüm konular' : 'Çıkmış tarzı karışık quiz');
+    }}, slides.length ? 'Karışık quiz (10 soru)' : 'Çıkmış tarzı karışık quiz (10)') : null,
+    allQs.length ? h('button',{class:'btn', onclick:()=>practicePast(c, allQs, 'Tüm çıkmışlar')}, `Tüm çıkmışları çöz (${allQs.length})`) : null,
     h('div',{class:'spacer'}),
     !slides.length ? null : h('select',{style:{width:'auto'}, onchange:e=>{S.topicSort=e.target.value; render();}},
       h('option',{value:'freq', selected:S.topicSort==='freq'},'Önce sık sorulanlar'),
       h('option',{value:'order', selected:S.topicSort==='order'},'Slayt sırası')));
 
-  if(!slides.length) return h('div',{}, head, h('div',{class:'card empty'},
-    h('h2',{},'Slayt yok'), h('p',{class:'muted'},'Ders slaytlarını yükle. Her konuyu kısa özet, ana maddeler ve kavram haritasına çevireyim.'),
-    examOnly.length ? h('div',{}, h('div',{class:'small muted', style:{marginBottom:'6px'}},'Çıkmışlarda geçen konular:'),
-      h('div',{class:'chips', style:{justifyContent:'center'}}, examOnly.map(t=>h('span',{class:'chip accent'}, `${t.name} ×${t.count}`)))) : null));
+  if(!slides.length) return examOnly.length
+    ? h('div',{class:'grid'}, head,
+        h('div',{class:'card', style:{padding:'12px 16px'}}, h('div',{class:'small muted'}, 'Slayt yok ama çıkmışlardan çalışabilirsin: konular çıkmış sorulardan çıkarıldı. Slayt yüklersen konu özetleri ve görseller de gelir.')),
+        ...examOnly.map((f,i)=>examTopicCard(c, f, maxN, totalExams, i===0)))
+    : h('div',{}, head, h('div',{class:'card empty'},
+        h('h2',{},'Slayt ya da çıkmış yok'), h('p',{class:'muted'},'Ders slaytlarını ya da çıkmış sınavları yükle. Sadece çıkmış yüklesen de çıkmış tarzı sorularla çalışabilirsin.')));
 
   const nav = slides.length > 1 ? h('div',{class:'chips', style:{marginBottom:'4px'}},
     slides.map((d,i)=>h('button',{class:'chip', style:{cursor:'pointer'}, onclick:()=>document.getElementById('slide-'+d.id)?.scrollIntoView({behavior:'smooth', block:'start'})},
@@ -1869,9 +1895,10 @@ function viewTopics(c){
           h('button',{class:'btn small danger', onclick:()=>deleteDoc(d)}, 'Sil')),
         h('div',{class:'grid'}, list.map((t,i)=>topicCard(c, t, si===slides.length-1 && i===0, fm, maxN, totalExams))));
     }),
-    examOnly.length ? h('div',{class:'card'}, h('h3',{},'Slaytlarda bulunmayan ama çıkmışlarda geçen konular'),
-      h('div',{class:'small muted', style:{marginBottom:'6px'}}, 'Çözmek için konuya dokun.'),
-      h('div',{class:'chips'}, examOnly.map(t=>h('button',{class:'chip accent', style:{cursor:'pointer'}, onclick:()=>practicePast(c, topicPastQs(c, [t.name]), `Çıkmışlar: ${t.name}`)}, `${t.name} ×${t.count} · çöz`)))) : null);
+    examOnly.length ? h('section',{class:'slidegroup'},
+      h('div',{class:'sghead'}, h('div',{style:{flex:1, minWidth:0}}, h('h2',{style:{margin:0}}, 'Slaytlarda olmayan çıkmış konuları'),
+        h('div',{class:'small muted'}, `${examOnly.length} konu · çıkmış sorulardan`))),
+      h('div',{class:'grid'}, examOnly.map(f=>examTopicCard(c, f, maxN, totalExams, false)))) : null);
 }
 
 function viewExams(c){
