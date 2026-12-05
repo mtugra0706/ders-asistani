@@ -989,9 +989,24 @@ function normCards(res){
 }
 function normQuiz(res){
   return pickList(res, 'questions','sorular','quiz','items').map(x=>{
-    let options = x.options || x.choices || x.secenekler || x.seçenekler || x.siklar || x.şıklar || [];
+    const type = norm(pickStr(x, 'type','tip','tur','tür'));
+    const q = pickStr(x, 'q','question','soru');
+    const explanation = pickStr(x, 'explanation','aciklama','açıklama','neden');
+    const topic = pickStr(x, 'topic','konu');
+    const pairsRaw = x.pairs || x.eslesmeler || x.eşleşmeler || x.matches;
+    if((Array.isArray(pairsRaw) && pairsRaw.length) || /match|eşleş|esles/.test(type)){
+      const pairs = arr(pairsRaw).map(p=>Array.isArray(p) ? {left:str(p[0]).trim(), right:str(p[1]).trim()}
+        : {left:pickStr(p, 'left','sol','a','term','kavram'), right:pickStr(p, 'right','sag','sağ','b','def','tanim','tanım')}).filter(p=>p.left && p.right);
+      return pairs.length >= 2 ? {type:'match', q:q || 'Eşleştir', pairs:pairs.slice(0,6), explanation, topic} : null;
+    }
+    let options = x.options || x.choices || x.secenekler || x.seçenekler || x.siklar || x.şıklar;
+    if(/fill|boşluk|bosluk|blank/.test(type) || !options){
+      const answer = pickStr(x, 'answer','cevap','dogru','doğru');
+      const accept = arr(x.accept || x.kabul || x.alternatives).map(v=>str(v).trim()).filter(Boolean);
+      return q && answer ? {type:'fill', q, answer, accept, explanation, topic} : null;
+    }
     if(!Array.isArray(options) && typeof options==='object') options = Object.values(options);
-    options = options.map(o=>typeof o==='object' ? pickStr(o, 'text','metin','option') : str(o)).map(o=>o.replace(/^[A-Fa-f][).:-]\s+/, ''));
+    options = arr(options).map(o=>typeof o==='object' ? pickStr(o, 'text','metin','option') : str(o)).map(o=>o.replace(/^[A-Fa-f][).:-]\s+/, ''));
     let ans = x.answer ?? x.correct ?? x.dogru ?? x.doğru ?? x.cevap ?? x.correct_index;
     let idx = parseInt(ans);
     if(isNaN(idx) && typeof ans==='string'){
@@ -999,15 +1014,22 @@ function normQuiz(res){
       if(/^[A-Fa-f]$/.test(t)) idx = t.toUpperCase().charCodeAt(0) - 65;
       else idx = options.findIndex(o=>norm(o)===norm(t.replace(/^[A-Fa-f][).:-]\s+/, '')));
     }
-    return {q: pickStr(x, 'q','question','soru'), options, answer: idx,
-      explanation: pickStr(x, 'explanation','aciklama','açıklama','neden'), topic: pickStr(x, 'topic','konu')};
-  }).filter(q=>q.q && q.options.length>=2 && q.answer>=0 && q.answer<q.options.length);
+    return {type:'mcq', q, options, answer:idx, explanation, topic};
+  }).filter(q=>q && q.q && (q.type!=='mcq' || (q.options.length>=2 && q.answer>=0 && q.answer<q.options.length)));
 }
-function topicByName(c, name){ return courseTopics(c.id).find(t=>norm(t.name)===norm(name)) || null; }
-function explainMore(c, context, title, quick){
-  openAsk(c, title, context, quick, null, null, 'tutor',
-    'Neresini anlamadığını kendi cümlelerinle yaz… (ör. "neden 2\'ye bölüyoruz anlamadım")');
+const simpTxt = v=>norm(v).normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/ı/g,'i').replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim();
+function lev(a, b){
+  const d = Array.from({length:a.length+1}, (_,i)=>[i, ...Array(b.length).fill(0)]);
+  for (let j=1;j<=b.length;j++) d[0][j] = j;
+  for (let i=1;i<=a.length;i++) for (let j=1;j<=b.length;j++)
+    d[i][j] = Math.min(d[i-1][j]+1, d[i][j-1]+1, d[i-1][j-1] + (a[i-1]===b[j-1] ? 0 : 1));
+  return d[a.length][b.length];
 }
+function fillOk(user, q){
+  const u = simpTxt(user); if(!u) return false;
+  return [q.answer, ...q.accept].some(a=>{ const t = simpTxt(a); return t && (u===t || (t.length>4 && lev(u,t)<=1) || (t.length>9 && lev(u,t)<=2)); });
+}
+const shuffle = list=>{ const x = list.slice(); for (let i=x.length-1;i>0;i--){ const j = Math.floor(Math.random()*(i+1)); [x[i],x[j]] = [x[j],x[i]]; } return x; };
 function cardsPrompt(c, topics){
   return `Ders: "${c.name}". Aşağıdaki konuyu/konuları öğrenciye çok hızlı öğretmek için soru-cevap kartları hazırla.
 Kurallar: ${topics.length>1 ? '12' : '8'} kart; kolaydan zora sırala (önce temel kavramlar, sonra ilişkiler, en son sınav tarzı sorular); çıkmışlarda sorulan noktaları mutlaka kapsa.
@@ -1061,13 +1083,23 @@ async function startCards(c, topics, title){
   run(cards);
 }
 function quizPrompt(c, topics, n){
+  const style = courseQuestions(c.id).slice(-12).map(q=>({tip:q.qtype, soru:str(q.text).slice(0,220)}));
+  const ctx = topics.map(t=>({konu:t.name, ozet:t.summary, ana_noktalar:t.key_points, kavramlar:t.terms, formuller:t.formulas}));
   return `Sen bu dersin hocası gibi soru hazırlayan bir sınav uzmanısın. Ders: "${c.name}"${c.instructor?` (Hoca: ${c.instructor})`:''}.
-Aşağıdaki konulardan ${n} soruluk çoktan seçmeli bir quiz hazırla. Konuda çıkmış sorular varsa hocanın tarzını ve odaklandığı noktaları taklit et.
-Kurallar: sade Türkçe; her soruda 4 şık; yanlış şıklar mantıklı görünsün ama kesin yanlış olsun; tek doğru cevap; kolay, orta ve zor karışık; konular arasında dengeli dağıt; doğru şıkkın yeri rastgele olsun.
-Konular: ${JSON.stringify(topics.map(t=>topicContext(c,t)))}
+${n} soruluk bir quiz hazırla.
+KAPSAM: Soruları aşağıdaki konuların TAMAMINA dengeli dağıt. Çıkmışlarda hiç sorulmamış konulardan ve ayrıntılardan da mutlaka sor; sadece daha önce sorulan noktalara odaklanma.${topics.length<=n ? ' Her konudan en az bir soru olsun.' : ''}
+TARZ: "hoca_tarzi" listesi SADECE hocanın soru sorma tarzını (dil, zorluk, ayrıntı düzeyi, hesap mı yorum mu) anlaman içindir. Bu soruların içeriğini tekrar sorma.${style.length ? '' : ' (Liste boşsa standart üniversite sınavı tarzında sor.)'}
+SORU TİPLERİ karışık olsun: yaklaşık yarısı çoktan seçmeli (4 şık), dörtte biri boşluk doldurma, dörtte biri eşleştirme. Tipler arka arkaya aynı gelmesin.
+Kurallar: sade Türkçe; çoktan seçmelide yanlış şıklar mantıklı görünsün ama kesin yanlış olsun, doğru şıkkın yeri rastgele olsun; boşluk doldurmada boşluğu ____ ile göster ve cevap 1-3 kelime olsun; eşleştirmede 3-5 çift olsun ve sağ taraflar birbirine çok benzemesin; kolay, orta, zor karışık. LaTeX kullanma.
+Konular: ${JSON.stringify(ctx)}
+hoca_tarzi: ${JSON.stringify(style)}
 SADECE şu JSON'u döndür:
-{"questions":[{"q":"soru metni","options":["şık","şık","şık","şık"],"answer":0,"explanation":"çözüm yolu: doğru cevaba nasıl ulaşıldığını 2-4 kısa cümleyle adım adım anlat (hesap varsa ara işlemleri göster) ve gerekirse yanlış şıkların neden yanlış olduğunu kısaca belirt","topic":"konu adı"}]}
-"answer" doğru şıkkın 0'dan başlayan sırasıdır.`;
+{"questions":[
+ {"type":"mcq","q":"soru","options":["şık","şık","şık","şık"],"answer":0,"explanation":"çözüm yolu","topic":"konu adı"},
+ {"type":"fill","q":"boşluğu ____ ile gösterilen cümle","answer":"doğru cevap","accept":["kabul edilebilir diğer yazımlar"],"explanation":"çözüm yolu","topic":"konu adı"},
+ {"type":"match","q":"Kavramları tanımlarıyla eşleştir","pairs":[{"left":"kavram","right":"karşılığı"}],"explanation":"çözüm yolu","topic":"konu adı"}
+]}
+"answer" çoktan seçmelide doğru şıkkın 0'dan başlayan sırasıdır. explanation: doğru cevaba nasıl ulaşıldığını 2-4 kısa cümleyle adım adım anlat (hesap varsa ara işlemleri göster).`;
 }
 async function startQuiz(c, topics, n, title){
   if(!needKey()) return;
@@ -1077,12 +1109,13 @@ async function startQuiz(c, topics, n, title){
   let qs;
   try {
     for (let attempt=0; attempt<2 && !(qs||[]).length; attempt++){
-      const res = await gemini([{text:quizPrompt(c, topics, n)}]);
+      const res = await gemini([{text:quizPrompt(c, topics, n)}], {timeout:40000});
       qs = normQuiz(res);
     }
     if(!qs.length) throw new Error('Quiz oluşturulamadı, tekrar dene.');
   } catch(e){ body.replaceChildren(h('div',{class:'err'}, e.message)); return; }
   let i = 0, score = 0; const wrong = [];
+  const typeName = {mcq:'Çoktan seçmeli', fill:'Boşluk doldurma', match:'Eşleştirme'};
   const finish = ()=>{
     const pct = Math.round(score/qs.length*100);
     const weak = [...new Set(wrong.map(q=>q.topic).filter(Boolean))];
@@ -1097,36 +1130,86 @@ async function startQuiz(c, topics, n, title){
   };
   const show = ()=>{
     if(i >= qs.length) return finish();
-    const q = qs[i]; let answered = false;
+    const q = qs[i]; let answered = false, userAnswer = null;
     const exp = h('div',{class:'exp', hidden:true}); exp.innerHTML = mdLite(str(q.explanation));
     const nextBtn = h('button',{class:'btn primary', hidden:true, onclick:()=>{ i++; show(); }}, i===qs.length-1 ? 'Sonucu gör' : 'Sonraki soru');
-    let picked = -1;
-    const L = k=>'ABCDEF'[k]+') '+q.options[k];
+    const correctText = ()=> q.type==='mcq' ? 'ABCDEF'[q.answer]+') '+q.options[q.answer]
+      : q.type==='fill' ? q.answer : q.pairs.map(p=>`${p.left} → ${p.right}`).join(' | ');
     const helpBtn = h('button',{class:'btn', hidden:true, onclick:()=>{
       const t = topicByName(c, q.topic);
-      explainMore(c, {quiz_sorusu:q.q, siklar:q.options.map((_,k)=>L(k)), dogru_cevap:L(q.answer),
-        ogrencinin_cevabi: picked>=0 ? L(picked) : null, ogrenci_dogru_mu: picked===q.answer,
-        verilen_aciklama:q.explanation, konu_bilgisi: t ? topicContext(c,t) : q.topic},
+      explainMore(c, {soru_tipi:typeName[q.type], quiz_sorusu:q.q,
+        siklar: q.type==='mcq' ? q.options.map((o,k)=>'ABCDEF'[k]+') '+o) : undefined,
+        eslestirilecekler: q.type==='match' ? q.pairs.map(p=>p.left) : undefined,
+        dogru_cevap: correctText(), ogrencinin_cevabi: userAnswer, ogrenci_dogru_mu: !wrong.includes(q),
+        verilen_aciklama: q.explanation, konu_bilgisi: t ? topicContext(c,t) : q.topic},
         'Bu soruyu anlamadım',
-        picked!==q.answer ? ['Sadece matematiğini göster','Neden benim şıkkım yanlış?','Çözümü daha basit anlat','Benzer bir soru sor']
-                          : ['Sadece matematiğini göster','Doğru yaptım ama nedenini bilmiyorum','Benzer bir soru sor']);
+        ['Sadece matematiğini göster','Neden benim cevabım yanlış?','Çözümü daha basit anlat','Benzer bir soru sor']);
     }}, 'Anlamadım, bana anlat');
-    const opts = q.options.map((o,k)=>h('button',{class:'opt', onclick:()=>{
-      if(answered) return; answered = true; picked = k;
-      const ok = k===q.answer; if(ok) score++; else wrong.push(q);
-      opts.forEach((b,bi)=>{
-        if(bi===q.answer){ b.classList.add('right'); b.append(' ✓'); }
-        else if(bi===k){ b.classList.add('wrong'); b.append(' ✗'); }
-        b.disabled = true;
-      });
+    const done = ok=>{
+      answered = true;
+      if(ok) score++; else wrong.push(q);
       exp.prepend(h('strong',{}, ok ? 'Doğru! ' : 'Yanlış. '));
       exp.hidden = false; nextBtn.hidden = false; helpBtn.hidden = false;
-    }}, h('span',{class:'ol'}, 'ABCDEF'[k]), h('span',{}, o)));
+    };
+    let area;
+    if(q.type==='mcq'){
+      const opts = q.options.map((o,k)=>h('button',{class:'opt', onclick:()=>{
+        if(answered) return; userAnswer = 'ABCDEF'[k]+') '+o;
+        opts.forEach((b,bi)=>{
+          if(bi===q.answer){ b.classList.add('right'); b.append(' ✓'); }
+          else if(bi===k){ b.classList.add('wrong'); b.append(' ✗'); }
+          b.disabled = true;
+        });
+        done(k===q.answer);
+      }}, h('span',{class:'ol'}, 'ABCDEF'[k]), h('span',{}, o)));
+      area = h('div',{class:'opts'}, opts);
+    } else if(q.type==='fill'){
+      const inp = h('input',{type:'text', placeholder:'Boşluğa gelecek cevabı yaz…', style:{flex:1, minWidth:'180px'}});
+      const fb = h('div',{class:'small', style:{marginTop:'8px'}});
+      const check = ()=>{
+        if(answered) return;
+        if(!inp.value.trim()) return toast('Önce cevabını yaz.', true);
+        userAnswer = inp.value.trim();
+        const ok = fillOk(userAnswer, q);
+        inp.disabled = true; checkBtn.disabled = true;
+        inp.style.borderColor = ok ? 'var(--good)' : 'var(--bad)';
+        if(!ok){
+          fb.replaceChildren('Doğru cevap: ', h('strong',{}, q.answer), ' ',
+            h('button',{class:'btn small', style:{marginLeft:'6px'}, onclick:e=>{ score++; wrong.splice(wrong.indexOf(q),1); e.target.replaceWith(h('span',{class:'muted'}, '(doğru sayıldı)')); }}, 'Aslında doğru yazdım'));
+        } else fb.replaceChildren(h('span',{style:{color:'var(--good)', fontWeight:600}}, '✓ Doğru'));
+        done(ok);
+      };
+      const checkBtn = h('button',{class:'btn primary', onclick:check}, 'Kontrol et');
+      inp.addEventListener('keydown', e=>{ if(e.key==='Enter') check(); });
+      area = h('div',{style:{marginTop:'12px'}}, h('div',{class:'row'}, inp, checkBtn), fb);
+      setTimeout(()=>inp.focus(), 50);
+    } else {
+      const rights = shuffle(q.pairs.map(p=>p.right));
+      const sels = q.pairs.map(()=>h('select',{style:{flex:1, minWidth:'160px'}}, h('option',{value:''}, 'Seç…'), rights.map(r=>h('option',{value:r}, r))));
+      const rows = q.pairs.map((p,k)=>h('div',{class:'row', style:{marginBottom:'8px', alignItems:'center'}},
+        h('div',{style:{flex:'0 0 38%', fontWeight:600}}, p.left), sels[k]));
+      const notes = q.pairs.map(()=>h('div',{class:'small', style:{margin:'-4px 0 8px 38%'}}));
+      const check = ()=>{
+        if(answered) return;
+        if(sels.some(s=>!s.value)) return toast('Önce hepsini eşleştir.', true);
+        userAnswer = q.pairs.map((p,k)=>`${p.left} → ${sels[k].value}`).join(' | ');
+        let all = true;
+        q.pairs.forEach((p,k)=>{
+          const ok = sels[k].value===p.right; all = all && ok;
+          sels[k].disabled = true; sels[k].style.borderColor = ok ? 'var(--good)' : 'var(--bad)';
+          if(!ok) notes[k].replaceChildren('Doğrusu: ', h('strong',{}, p.right));
+        });
+        checkBtn.disabled = true;
+        done(all);
+      };
+      const checkBtn = h('button',{class:'btn primary', onclick:check}, 'Kontrol et');
+      area = h('div',{style:{marginTop:'12px'}}, q.pairs.map((_,k)=>[rows[k], notes[k]]), h('div',{style:{textAlign:'right'}}, checkBtn));
+    }
     body.replaceChildren(
-      h('div',{class:'row small muted'}, `Soru ${i+1}/${qs.length}`, h('div',{class:'spacer'}), q.topic ? h('span',{class:'chip'}, q.topic) : null),
+      h('div',{class:'row small muted'}, `Soru ${i+1}/${qs.length} · ${typeName[q.type]}`, h('div',{class:'spacer'}), q.topic ? h('span',{class:'chip'}, q.topic) : null),
       h('div',{class:'qbar'}, h('div',{style:{width:(i/qs.length*100)+'%'}})),
       h('h3',{class:'qq'}, q.q),
-      h('div',{class:'opts'}, opts),
+      area,
       exp,
       h('div',{class:'row', style:{justifyContent:'flex-end', marginTop:'12px'}}, helpBtn, nextBtn));
   };
@@ -1583,8 +1666,8 @@ function viewTopics(c){
   const head = h('div',{class:'row', style:{marginBottom:'6px'}},
     h('button',{class:'btn primary', onclick:()=>openSlideUpload(c)}, '+ Slayt yükle'),
     topics.length ? h('button',{class:'btn', onclick:()=>{
-      const pick = topics.slice().sort((a,b)=>(fm.get(norm(b.name))?.count||0)-(fm.get(norm(a.name))?.count||0)).slice(0,6);
-      startQuiz(c, pick, 10, 'Karışık quiz: sık çıkan konular');
+      const pick = topics.length > 10 ? shuffle(topics).slice(0,10) : topics;
+      startQuiz(c, pick, 10, 'Karışık quiz: tüm konular');
     }}, 'Karışık quiz (10 soru)') : null,
     h('div',{class:'spacer'}),
     !slides.length ? null : h('select',{style:{width:'auto'}, onchange:e=>{S.topicSort=e.target.value; render();}},
