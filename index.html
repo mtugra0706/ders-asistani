@@ -147,6 +147,9 @@ dl.terms dd{margin:0;color:var(--text-2)}
 .score{font-size:44px;font-weight:800}
 .center-small{text-align:center;padding:20px 0}
 .tact{display:flex;gap:8px;flex-wrap:wrap}
+.fcard{border:1px solid var(--line);border-radius:16px;padding:22px;margin-top:14px;background:var(--surface-2);cursor:pointer;min-height:150px}
+.fq{font-size:18px;font-weight:600;line-height:1.45}
+.fa{margin-top:16px;padding-top:14px;border-top:1px dashed var(--line);font-size:15px;line-height:1.55}
 .slidegroup{display:grid;gap:10px;scroll-margin-top:70px}
 .sghead{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 4px 2px;border-top:2px solid var(--line)}
 /* questions */
@@ -865,7 +868,7 @@ function topicContext(c, t){
   return {konu:t.name, ozet:t.summary, ana_noktalar:t.key_points, kavramlar:t.terms, formuller:t.formulas,
     slayt_gorselleri:arr(t.visuals).map(v=>v.caption), cikmis_sorular:qs};
 }
-function openAsk(c, title, context, quick, autoText){
+function openAsk(c, title, context, quick, autoText, autoParts){
   if(!needKey()) return;
   const system = `Sen sabırlı ve samimi bir üniversite özel hocasısın. Ders: "${c.name}"${c.instructor?` (Hoca: ${c.instructor})`:''}.
 Öğrenci görsel öğreniyor ve uzun metin okumayı sevmiyor. Cevapların kısa ve sade Türkçe olsun: kısa maddeler, somut örnek, günlük hayattan benzetme kullan. Gerekirse adım adım anlat. En önemli kelimeleri **kalın** yaz. Başlık kullanma. Formülleri LaTeX ya da $ işareti kullanmadan düz metinle yaz (ör. V = I × R).
@@ -875,13 +878,13 @@ Bağlam: ${JSON.stringify(context)}`;
   const msgs = h('div',{class:'chat'});
   const input = h('textarea',{rows:2, placeholder:'Anlamadığın yeri yaz… (Enter: gönder)'});
   let sending = false;
-  const send = async text=>{
+  const send = async (text, extraParts)=>{
     text = str(text).trim(); if(!text || sending) return;
     sending = true; input.value = '';
-    msgs.append(h('div',{class:'msg me'}, text));
+    msgs.append(h('div',{class:'msg me'}, text, extraParts?.length ? h('div',{class:'small', style:{opacity:.8, marginTop:'4px'}}, `(${extraParts.length} fotoğraf eklendi)`) : null));
     const ans = h('div',{class:'msg ai'}, h('span',{class:'muted'}, 'Yazıyor…'));
     msgs.append(ans); msgs.scrollTop = msgs.scrollHeight;
-    history.push({role:'user', parts:[{text}]});
+    history.push({role:'user', parts:[{text}, ...(extraParts||[])]});
     try {
       const full = await geminiStream(history, system, t=>{ ans.innerHTML = mdLite(t); msgs.scrollTop = msgs.scrollHeight; });
       history.push({role:'model', parts:[{text:full}]});
@@ -893,7 +896,7 @@ Bağlam: ${JSON.stringify(context)}`;
     msgs,
     h('div',{class:'chips', style:{marginBottom:'8px'}}, quick.map(q=>h('button',{class:'chip', style:{cursor:'pointer'}, onclick:()=>send(q)}, q))),
     h('div',{class:'chatin'}, input, h('button',{class:'btn primary', onclick:()=>send(input.value)}, 'Gönder'))));
-  if(autoText) send(autoText); else setTimeout(()=>input.focus(), 50);
+  if(autoText) send(autoText, autoParts); else setTimeout(()=>input.focus(), 50);
 }
 function askTopic(c, t){
   openAsk(c, t.name, topicContext(c, t),
@@ -905,6 +908,70 @@ function askQuestion(c, q){
      konu_bilgisi: (()=>{ const t = courseTopics(c.id).find(x=>norm(x.name)===norm(q.topic)); return t ? topicContext(c,t) : null; })()},
     ['Daha basit anlat','Bu konuyu nereden çalışmalıyım?','Benzer bir soru sor'],
     'Bu soruyu adım adım çöz ve neden öyle olduğunu kısaca açıkla.');
+}
+function openSolver(c){
+  if(!needKey()) return;
+  const fp = filePicker('image/*', true, 'Sorunun fotoğrafını çek ya da seç (isteğe bağlı)');
+  const ta = h('textarea',{rows:3, placeholder:'Soruyu yaz ya da sadece fotoğraf ekle…',
+    style:{width:'100%', padding:'9px 11px', border:'1px solid var(--line)', borderRadius:'10px', background:'var(--surface)', marginTop:'12px', resize:'vertical'}});
+  modal('Soru çöz', h('div',{}, fp.el, ta,
+    h('p',{class:'small muted'}, 'Çıkmışta olmayan herhangi bir soru da olur. Telefonda "Dosya seç"e basınca kamera açılabilir.')),
+    close=>[h('button',{class:'btn primary', onclick:async()=>{
+      const files = fp.files(); const text = ta.value.trim();
+      if(!files.length && !text) return toast('Soruyu yaz ya da fotoğraf ekle.', true);
+      close();
+      const parts = await Promise.all(files.map(async f=>{ try { return await fileToPart(await imageToJpeg(f)); } catch { return fileToPart(f); } }));
+      openAsk(c, 'Soru çözümü', {ders_konulari: allTopicNames(c.id)},
+        ['Daha basit anlat','Bu hangi konudan?','Benzer bir soru sor'],
+        text ? `${text}\n\nBu soruyu adım adım çöz ve kısaca açıkla.` : 'Fotoğraftaki soruyu adım adım çöz ve kısaca açıkla.', parts);
+    }}, 'Çöz')]);
+}
+function cardsPrompt(c, topics){
+  return `Ders: "${c.name}". Aşağıdaki konuyu/konuları öğrenciye çok hızlı öğretmek için soru-cevap kartları hazırla.
+Kurallar: ${topics.length>1 ? '12' : '8'} kart; kolaydan zora sırala (önce temel kavramlar, sonra ilişkiler, en son sınav tarzı sorular); çıkmışlarda sorulan noktaları mutlaka kapsa.
+Soru tek kısa cümle. Cevap en fazla 2 kısa cümle, sade Türkçe; gerekirse çok kısa bir örnek ekle. LaTeX kullanma.
+Konular: ${JSON.stringify(topics.map(t=>topicContext(c,t)))}
+SADECE şu JSON'u döndür: {"cards":[{"q":"soru","a":"kısa cevap","topic":"konu adı"}]}`;
+}
+async function startCards(c, topics, title){
+  if(!needKey()) return;
+  if(!topics.length) return toast('Önce slayt yükle.', true);
+  const body = h('div',{}, h('div',{class:'center-small muted'}, h('div',{class:'spin'}), 'Kartlar hazırlanıyor…'));
+  const close = sheet(title, body);
+  let cards;
+  try {
+    const res = await gemini([{text:cardsPrompt(c, topics)}]);
+    cards = arr(res.cards).filter(x=>str(x.q) && str(x.a));
+    if(!cards.length) throw new Error('Kartlar oluşturulamadı, tekrar dene.');
+  } catch(e){ body.replaceChildren(h('div',{class:'err'}, e.message)); return; }
+  const run = list=>{
+    let i = 0, known = 0; const unknown = [];
+    const finish = ()=>{
+      body.replaceChildren(h('div',{class:'center-small'},
+        h('div',{class:'score'}, `${known}/${list.length}`),
+        h('div',{class:'muted'}, unknown.length ? `${unknown.length} kartı henüz bilmiyorsun.` : 'Hepsini biliyorsun, süper!'),
+        h('div',{class:'row', style:{justifyContent:'center', marginTop:'18px'}},
+          h('button',{class:'btn', onclick:close}, 'Kapat'),
+          unknown.length ? h('button',{class:'btn primary', onclick:()=>run(unknown)}, 'Bilmediklerimi tekrar et') : null,
+          h('button',{class:'btn', onclick:()=>{ close(); startQuiz(c, topics, 5, `Quiz: ${title.replace(/^Soru-cevap: /,'')}`); }}, 'Şimdi quiz çöz'))));
+    };
+    const show = ()=>{
+      if(i >= list.length) return finish();
+      const card = list[i];
+      const ans = h('div',{class:'fa', hidden:true}, card.a);
+      const judge = h('div',{class:'row', hidden:true, style:{justifyContent:'center', marginTop:'14px'}},
+        h('button',{class:'btn', onclick:()=>{ unknown.push(card); i++; show(); }}, 'Bilmiyordum'),
+        h('button',{class:'btn primary', onclick:()=>{ known++; i++; show(); }}, 'Biliyordum'));
+      const reveal = h('button',{class:'btn primary', style:{marginTop:'14px'}, onclick:()=>{ ans.hidden = false; judge.hidden = false; reveal.remove(); }}, 'Cevabı gör');
+      body.replaceChildren(
+        h('div',{class:'row small muted'}, `Kart ${i+1}/${list.length}`, h('div',{class:'spacer'}), card.topic ? h('span',{class:'chip'}, card.topic) : null),
+        h('div',{class:'qbar'}, h('div',{style:{width:(i/list.length*100)+'%'}})),
+        h('div',{class:'fcard', onclick:()=>{ if(ans.hidden){ ans.hidden = false; judge.hidden = false; reveal.remove(); } }}, h('div',{class:'fq'}, card.q), ans),
+        h('div',{style:{textAlign:'center'}}, reveal), judge);
+    };
+    show();
+  };
+  run(cards);
 }
 function quizPrompt(c, topics, n){
   return `Sen bu dersin hocası gibi soru hazırlayan bir sınav uzmanısın. Ders: "${c.name}"${c.instructor?` (Hoca: ${c.instructor})`:''}.
@@ -1115,6 +1182,7 @@ function viewCourse(c, tab){
         h('button',{class:'ghost small', onclick:()=>location.hash='#/'}, '← Derslerim'),
         h('h1',{}, h('span',{style:{display:'inline-block',width:'12px',height:'12px',borderRadius:'4px',background:c.color||PALETTE[0],marginRight:'10px',verticalAlign:'middle'}}), c.name),
         h('div',{class:'muted small'}, [c.instructor, c.term].filter(Boolean).join(' · '))),
+      h('button',{class:'btn primary', onclick:()=>openSolver(c)}, 'Soru çöz (foto / yazı)'),
       nx && h('div',{class:'card', style:{padding:'8px 14px'}}, h('div',{class:'small muted'}, nx.name||'Sınav'), h('div',{style:{fontWeight:700,fontSize:'18px'}}, daysText(nx.n)))),
     h('div',{class:'tabs'}, tabs.map(([k,l])=>h('button',{class:'tab'+(k===tab?' on':''), onclick:()=>location.hash=`#/c/${c.id}/${k}`}, l))),
     body);
@@ -1224,6 +1292,7 @@ function topicCard(c, t, open, fm, maxN, totalExams){
       t.pages && h('span',{class:'small muted'}, 's. '+t.pages)),
     h('div',{class:'topic-body'},
       h('div',{class:'tact'},
+        h('button',{class:'btn small primary', onclick:()=>startCards(c, [t], `Soru-cevap: ${t.name}`)}, 'Soru-cevapla öğren'),
         h('button',{class:'btn small', onclick:()=>askTopic(c, t)}, 'Anlamadığım yeri sor'),
         h('button',{class:'btn small', onclick:()=>startQuiz(c, [t], 5, `Quiz: ${t.name}`)}, 'Bu konudan quiz (5 soru)')),
       t.summary && h('p',{style:{margin:0,fontSize:'16px'}}, t.summary),
@@ -1284,6 +1353,7 @@ function viewTopics(c){
           h('div',{style:{flex:1, minWidth:0}},
             h('h2',{style:{margin:0}}, `${si+1}. ${d.title}`),
             h('div',{class:'small muted'}, [arr(d.data?.files).join(', '), `${list.length} konu`, d.data?.pages ? `${d.data.pages} sayfa` : '', totalExams ? `çıkmışlarda ${hits} soru` : ''].filter(Boolean).join(' · '))),
+          h('button',{class:'btn small', onclick:()=>startCards(c, list, `Soru-cevap: ${d.title}`)}, 'Soru-cevapla öğren'),
           h('button',{class:'btn small', onclick:()=>startQuiz(c, list, 10, `Quiz: ${d.title}`)}, 'Bu slayttan quiz'),
           h('button',{class:'btn small danger', onclick:()=>deleteDoc(d)}, 'Sil')),
         h('div',{class:'grid'}, list.map((t,i)=>topicCard(c, t, si===slides.length-1 && i===0, fm, maxN, totalExams))));
