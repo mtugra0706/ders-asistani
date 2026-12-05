@@ -149,6 +149,10 @@ dl.terms dd{margin:0;color:var(--text-2)}
 .score{font-size:44px;font-weight:800}
 .center-small{text-align:center;padding:20px 0}
 .tact{display:flex;gap:8px;flex-wrap:wrap}
+.bigclock{font-size:56px;font-weight:800;text-align:center;font-variant-numeric:tabular-nums;letter-spacing:1px;line-height:1.1}
+#tbtimer{font-variant-numeric:tabular-nums}
+#tbtimer.on{border-color:var(--accent);color:var(--accent);font-weight:700}
+.durs .chip.on{background:var(--accent);border-color:var(--accent);color:#fff}
 .fcard{border:1px solid var(--line);border-radius:16px;padding:22px;margin-top:14px;background:var(--surface-2);cursor:pointer;min-height:150px}
 .fq{font-size:18px;font-weight:600;line-height:1.45}
 .fa{margin-top:16px;padding-top:14px;border-top:1px dashed var(--line);font-size:15px;line-height:1.55}
@@ -219,7 +223,7 @@ const GBASE = 'https://generativelanguage.googleapis.com/v1beta';
 const DARK = matchMedia('(prefers-color-scheme: dark)').matches;
 
 let sb = null;
-const S = { user:null, settings:{}, courses:[], docs:[], loaded:false, loadError:null, topicSort:'freq' };
+const S = { user:null, settings:{}, courses:[], docs:[], sessions:[], loaded:false, loadError:null, topicSort:'freq' };
 
 /* ---------- küçük yardımcılar ---------- */
 const $ = (s, r=document) => r.querySelector(s);
@@ -386,6 +390,9 @@ async function loadAll(){
       : 'Veriler yüklenemedi: ' + err.message;
   }
   S.courses = c.data || []; S.docs = d.data || []; S.settings = s.data || {};
+  const since = new Date(Date.now() - 35*864e5).toISOString();
+  const ss = await sb.from('study_sessions').select('*').gte('started_at', since).order('started_at');
+  S.sessions = ss.error ? [] : (ss.data || []);
   S.loaded = true; render();
 }
 async function saveSettings(patch){
@@ -1172,11 +1179,167 @@ async function runRemap(c){
   b.done(); render();
 }
 
+/* ---------- çalışma sayacı ---------- */
+const TIMER_KEY = 'da_timer';
+function timerState(){ try { return JSON.parse(localStorage.getItem(TIMER_KEY)); } catch { return null; } }
+function setTimerState(t){ try { t ? localStorage.setItem(TIMER_KEY, JSON.stringify(t)) : localStorage.removeItem(TIMER_KEY); } catch {} }
+function timerElapsed(t){ return t ? t.acc + (t.paused ? 0 : Date.now() - t.runStart) : 0; }
+function fmtHM(min){ min = Math.round(min); const hh = Math.floor(min/60), mm = min%60; return hh ? `${hh} sa ${mm} dk` : `${mm} dk`; }
+function fmtTimer(ms){ const x = Math.max(0, Math.floor(ms/1000)); const hh = Math.floor(x/3600), mm = Math.floor(x%3600/60), ss = x%60;
+  return (hh ? hh+':'+String(mm).padStart(2,'0') : String(mm).padStart(2,'0')) + ':' + String(ss).padStart(2,'0'); }
+function dayKey(d){ const x = new Date(d); return x.getFullYear()+'-'+String(x.getMonth()+1).padStart(2,'0')+'-'+String(x.getDate()).padStart(2,'0'); }
+function courseName(id){ return id ? (S.courses.find(c=>c.id===id)?.name || 'Silinmiş ders') : 'Genel'; }
+function goalMin(){ return Number(S.settings.daily_goal_min) || 120; }
+function minutesOn(key, withRunning=true){
+  let m = S.sessions.filter(x=>dayKey(x.started_at)===key).reduce((a,x)=>a+x.minutes, 0);
+  const t = timerState();
+  if(withRunning && t && dayKey(t.startedAt)===key) m += timerElapsed(t)/60000;
+  return m;
+}
+function timerLabel(){
+  const t = timerState();
+  if(!t) return `Bugün ${fmtHM(minutesOn(dayKey(Date.now())))}`;
+  const ms = t.plannedMin ? t.plannedMin*60000 - timerElapsed(t) : timerElapsed(t);
+  return (t.paused ? 'Durdu ' : '') + fmtTimer(ms);
+}
+function beep(){
+  try {
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    [0, 0.35, 0.7].forEach(off=>{ const o = ac.createOscillator(), g = ac.createGain(); o.frequency.value = 880; o.connect(g); g.connect(ac.destination);
+      g.gain.setValueAtTime(0.25, ac.currentTime+off); g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime+off+0.3); o.start(ac.currentTime+off); o.stop(ac.currentTime+off+0.3); });
+  } catch {}
+}
+function startTimer(courseId, plannedMin){
+  if(timerState()) return;
+  const now = Date.now();
+  setTimerState({startedAt:now, runStart:now, acc:0, paused:false, plannedMin:plannedMin||0, courseId:courseId||null});
+  try { if('Notification' in window && Notification.permission==='default') Notification.requestPermission(); } catch {}
+}
+function pauseTimer(){ const t = timerState(); if(!t || t.paused) return; t.acc += Date.now() - t.runStart; t.paused = true; setTimerState(t); }
+function resumeTimer(){ const t = timerState(); if(!t || !t.paused) return; t.runStart = Date.now(); t.paused = false; setTimerState(t); }
+async function finishTimer(save=true){
+  const t = timerState(); if(!t) return;
+  let ms = timerElapsed(t); if(t.plannedMin) ms = Math.min(ms, t.plannedMin*60000);
+  setTimerState(null);
+  const minutes = Math.round(ms/60000);
+  if(save && minutes >= 1){
+    const {data, error} = await sb.from('study_sessions').insert({course_id:t.courseId, started_at:new Date(t.startedAt).toISOString(), ended_at:new Date().toISOString(), minutes}).select().single();
+    if(error) toast('Süre kaydedilemedi: '+error.message, true);
+    else { S.sessions.push(data); toast(`${fmtHM(minutes)} çalışma kaydedildi.`); }
+  } else if(save) toast('1 dakikadan kısa olduğu için kaydedilmedi.');
+  timerRefresh?.(); updateTopTimer();
+}
+function updateTopTimer(){
+  const el = document.getElementById('tbtimer'); if(!el) return;
+  const t = timerState();
+  el.textContent = timerLabel(); el.classList.toggle('on', !!t);
+  document.title = t && !t.paused ? `${el.textContent} · Ders Asistanı` : 'Ders Asistanı';
+}
+let timerRefresh = null;
+setInterval(()=>{
+  if(!sb || !S.user || !S.loaded) return;
+  const t = timerState();
+  if(t && t.plannedMin && !t.paused && timerElapsed(t) >= t.plannedMin*60000){
+    beep();
+    try { if('Notification' in window && Notification.permission==='granted') new Notification('Süre doldu!', {body:`${t.plannedMin} dakikalık çalışman bitti. Kısa bir mola ver.`}); } catch {}
+    toast(`Süre doldu! ${t.plannedMin} dakika çalıştın, kısa bir mola ver.`);
+    finishTimer(true);
+    return;
+  }
+  updateTopTimer();
+  timerRefresh?.();
+}, 1000);
+
+function todayCard(){
+  const today = minutesOn(dayKey(Date.now())), goal = goalMin();
+  const t = timerState();
+  return h('div',{class:'card', style:{marginBottom:'14px', cursor:'pointer'}, onclick:()=>openTimer()},
+    h('div',{class:'row'},
+      h('div',{style:{flex:1}}, h('div',{class:'small muted'}, 'Bugün çalıştığın'),
+        h('div',{style:{fontSize:'22px', fontWeight:700}}, `${fmtHM(today)} `, h('span',{class:'small muted', style:{fontWeight:400}}, `/ hedef ${fmtHM(goal)}`))),
+      h('button',{class:'btn'+(t?'':' primary'), onclick:e=>{ e.stopPropagation(); openTimer(); }}, t ? 'Sayacı göster' : 'Çalışmaya başla')),
+    h('div',{class:'qbar', style:{marginTop:'10px', height:'6px'}}, h('div',{style:{width:Math.min(100, today/goal*100)+'%'}})));
+}
+
+function openTimer(presetCourse){
+  const body = h('div',{});
+  let selCourse = presetCourse || null, selMin = 25;
+  const draw = ()=>{
+    const t = timerState();
+    const todayKey = dayKey(Date.now());
+    const today = minutesOn(todayKey), goal = goalMin();
+    let top;
+    if(t){
+      const el = timerElapsed(t);
+      const clock = h('div',{class:'bigclock', id:'bigclock'}, t.plannedMin ? fmtTimer(t.plannedMin*60000-el) : fmtTimer(el));
+      top = h('div',{class:'card', style:{textAlign:'center'}},
+        h('div',{class:'small muted'}, `${courseName(t.courseId)} · ${t.plannedMin ? `${t.plannedMin} dk hedef (geri sayım)` : 'serbest çalışma'}${t.paused ? ' · durduruldu' : ''}`),
+        clock,
+        t.plannedMin ? h('div',{class:'qbar', style:{margin:'8px 0 4px'}}, h('div',{id:'bigbar', style:{width:Math.min(100, el/(t.plannedMin*60000)*100)+'%'}})) : null,
+        h('div',{class:'row', style:{justifyContent:'center', marginTop:'12px'}},
+          t.paused ? h('button',{class:'btn primary', onclick:()=>{ resumeTimer(); draw(); }}, 'Devam et')
+                   : h('button',{class:'btn', onclick:()=>{ pauseTimer(); draw(); }}, 'Duraklat'),
+          h('button',{class:'btn primary', onclick:async()=>{ await finishTimer(true); draw(); }}, 'Bitir ve kaydet'),
+          h('button',{class:'btn danger', onclick:()=>{ if(confirm('Bu çalışma kaydedilmeden silinsin mi?')){ finishTimer(false); draw(); } }}, 'İptal')));
+    } else {
+      const custom = h('input',{type:'number', min:1, max:600, placeholder:'dk', style:{width:'80px'}, oninput:e=>{ const v = parseInt(e.target.value); if(v>0){ selMin = v; chips.forEach(c=>c.classList.remove('on')); } }});
+      const opts = [['Serbest',0],['25 dk',25],['45 dk',45],['60 dk',60],['90 dk',90]];
+      const chips = opts.map(([l,v])=>h('button',{class:'chip'+(selMin===v?' on':''), style:{cursor:'pointer', padding:'5px 12px', fontSize:'13px'}, onclick:()=>{ selMin = v; custom.value=''; chips.forEach(c=>c.classList.remove('on')); chips[opts.findIndex(o=>o[1]===v)].classList.add('on'); }}, l));
+      const csel = h('select',{onchange:e=>{ selCourse = e.target.value || null; }},
+        h('option',{value:''},'Genel (ders seçmeden)'),
+        S.courses.filter(c=>!c.archived).map(c=>h('option',{value:c.id, selected:c.id===selCourse}, c.name)));
+      top = h('div',{class:'card'},
+        h('label',{class:'f'}, h('span',{},'Hangi derse çalışacaksın?'), csel),
+        h('div',{class:'small muted', style:{marginBottom:'6px'}}, 'Ne kadar çalışacaksın?'),
+        h('div',{class:'row durs'}, chips, custom),
+        h('div',{style:{marginTop:'14px', textAlign:'center'}},
+          h('button',{class:'btn primary', style:{fontSize:'16px', padding:'10px 22px'}, onclick:()=>{ startTimer(selCourse, selMin); updateTopTimer(); draw(); }}, 'Başlat')));
+    }
+    // bugün
+    const byCourse = {};
+    for (const x of S.sessions.filter(x=>dayKey(x.started_at)===todayKey)) byCourse[courseName(x.course_id)] = (byCourse[courseName(x.course_id)]||0) + x.minutes;
+    if(t && dayKey(t.startedAt)===todayKey){ const n = courseName(t.courseId); byCourse[n] = (byCourse[n]||0) + timerElapsed(t)/60000; }
+    const goalIn = h('input',{type:'number', min:10, max:960, value:goal, style:{width:'90px'}});
+    const days = Array.from({length:7}, (_,i)=>{ const d = new Date(); d.setDate(d.getDate()-(6-i)); return d; });
+    const dayNames = ['Paz','Pzt','Sal','Çar','Per','Cum','Cmt'];
+    const weekItems = days.map(d=>({label:`${dayNames[d.getDay()]} ${d.getDate()}`, value:Math.round(minutesOn(dayKey(d))), extra: minutesOn(dayKey(d))>=goal ? 'hedef tamam' : `hedef ${goal} dk`}));
+    const weekTotal = weekItems.reduce((a,x)=>a+x.value, 0);
+    body.replaceChildren(
+      top,
+      h('div',{class:'card', style:{marginTop:'12px'}},
+        h('div',{class:'row'}, h('h3',{style:{flex:1, margin:0}}, 'Bugün'),
+          h('span',{class:'small muted'}, 'Günlük hedef:'), goalIn, h('span',{class:'small muted'}, 'dk'),
+          h('button',{class:'btn small', onclick:async()=>{ const v = parseInt(goalIn.value); if(!(v>0)) return; try { await saveSettings({daily_goal_min:v}); toast('Hedef kaydedildi.'); draw(); updateTopTimer(); } catch(e){ toast(e.message, true); } }}, 'Kaydet')),
+        h('div',{style:{fontSize:'20px', fontWeight:700, marginTop:'8px'}}, `${fmtHM(today)} `, h('span',{class:'small muted', style:{fontWeight:400}}, `/ ${fmtHM(goal)}`),
+          today>=goal ? h('span',{class:'chip accent', style:{marginLeft:'8px'}}, 'Hedef tamam') : h('span',{class:'small muted', style:{marginLeft:'8px', fontWeight:400}}, `kalan ${fmtHM(goal-today)}`)),
+        h('div',{class:'qbar', style:{margin:'8px 0 12px', height:'6px'}}, h('div',{id:'todaybar', style:{width:Math.min(100, today/goal*100)+'%'}})),
+        Object.keys(byCourse).length ? hbars(Object.entries(byCourse).sort((a,b)=>b[1]-a[1]).map(([label,v])=>({label, value:Math.round(v)})), 'dk')
+          : h('div',{class:'small muted'}, 'Bugün henüz kayıtlı çalışma yok.')),
+      h('div',{class:'card', style:{marginTop:'12px'}},
+        h('div',{class:'row'}, h('h3',{style:{flex:1, margin:0}}, 'Son 7 gün'), h('span',{class:'small muted'}, `toplam ${fmtHM(weekTotal)} · günlük ort. ${fmtHM(weekTotal/7)}`)),
+        h('div',{style:{marginTop:'10px'}}, hbars(weekItems, 'dk'))));
+  };
+  const close = sheet('Çalışma sayacı', body);
+  draw();
+  timerRefresh = ()=>{
+    if(!body.isConnected){ timerRefresh = null; return; }
+    const t = timerState(); const clock = body.querySelector('#bigclock');
+    if(t && clock){
+      const el = timerElapsed(t);
+      clock.textContent = t.plannedMin ? fmtTimer(t.plannedMin*60000-el) : fmtTimer(el);
+      const bar = body.querySelector('#bigbar'); if(bar) bar.style.width = Math.min(100, el/(t.plannedMin*60000)*100)+'%';
+      const tb = body.querySelector('#todaybar'); if(tb) tb.style.width = Math.min(100, minutesOn(dayKey(Date.now()))/goalMin()*100)+'%';
+    } else if(!t && clock){ draw(); }
+  };
+  return close;
+}
+
 /* ---------- görünümler ---------- */
 function topbar(){
   return h('div',{class:'topbar'}, h('div',{class:'wrap'},
     h('button',{class:'brand', onclick:()=>location.hash='#/'}, h('span',{class:'dot'},'D'), 'Ders Asistanı'),
     h('div',{class:'spacer'}),
+    h('button',{class:'btn small'+(timerState()?' on':''), id:'tbtimer', onclick:()=>openTimer()}, timerLabel()),
     h('button',{class:'btn small', onclick:()=>location.hash='#/ayarlar'}, 'Ayarlar')));
 }
 function keyBanner(){
@@ -1230,6 +1393,7 @@ function viewHome(showArchived=false){
   return h('div',{class:'wrap'},
     S.loadError && h('div',{class:'err', style:{marginBottom:'14px'}}, S.loadError),
     keyBanner(),
+    !showArchived ? todayCard() : null,
     h('div',{class:'head'},
       h('div',{style:{flex:1}}, h('h1',{}, showArchived?'Arşiv':'Derslerim'),
         h('div',{class:'muted small'}, showArchived?'Geçmiş dönemlerin dersleri':'Slaytlar görsele, çıkmışlar hoca raporuna dönüşür.')),
@@ -1274,6 +1438,7 @@ function viewCourse(c, tab){
         h('button',{class:'ghost small', onclick:()=>location.hash='#/'}, '← Derslerim'),
         h('h1',{}, h('span',{style:{display:'inline-block',width:'12px',height:'12px',borderRadius:'4px',background:c.color||PALETTE[0],marginRight:'10px',verticalAlign:'middle'}}), c.name),
         h('div',{class:'muted small'}, [c.instructor, c.term].filter(Boolean).join(' · '))),
+      h('button',{class:'btn', onclick:()=>openTimer(c.id)}, 'Çalışmaya başla'),
       h('button',{class:'btn primary', onclick:()=>openSolver(c)}, 'Soru çöz (foto / yazı)'),
       nx && h('div',{class:'card', style:{padding:'8px 14px'}}, h('div',{class:'small muted'}, nx.name||'Sınav'), h('div',{style:{fontWeight:700,fontSize:'18px'}}, daysText(nx.n)))),
     h('div',{class:'tabs'}, tabs.map(([k,l])=>h('button',{class:'tab'+(k===tab?' on':''), onclick:()=>location.hash=`#/c/${c.id}/${k}`}, l))),
