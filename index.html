@@ -128,7 +128,8 @@ dl.terms dd{margin:0;color:var(--text-2)}
 .msg.ai{align-self:flex-start;background:var(--surface-2);border-bottom-left-radius:4px}
 .msg.ai p{margin:0 0 6px}
 .msg.ai p:last-child{margin-bottom:0}
-.msg.ai ul{margin:4px 0 6px;padding-left:18px}
+.msg.ai ul,.msg.ai ol{margin:4px 0 8px;padding-left:20px}
+.msg.ai li{margin:3px 0}
 .msg.ai code{background:var(--surface);padding:1px 5px;border-radius:5px}
 .msg.errmsg{color:var(--bad)}
 .chatin{display:flex;gap:8px;align-items:flex-end}
@@ -851,16 +852,19 @@ async function geminiStream(contents, system, onText){
 function mdLite(text){
   const esc = x=>x.replace(/[&<>"']/g, ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   const inline = x=>x.replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/`([^`]+)`/g,'<code>$1</code>');
-  let html = '', inList = false;
+  let html = '', list = null;
+  const close = ()=>{ if(list){ html += `</${list}>`; list = null; } };
   for (const l of esc(text).split('\n')){
-    const m = l.match(/^\s*(?:[-*•]|\d+[.)])\s+(.*)/);
-    if(m){ if(!inList){ html += '<ul>'; inList = true; } html += '<li>'+inline(m[1])+'</li>'; }
-    else {
-      if(inList){ html += '</ul>'; inList = false; }
-      if(l.trim()) html += '<p>'+inline(l.replace(/^#+\s*/,''))+'</p>';
+    const ol = l.match(/^\s*\d+[.)]\s+(.*)/), ul = l.match(/^\s*[-*•]\s+(.*)/);
+    if(ol || ul){
+      const tag = ol ? 'ol' : 'ul';
+      if(list !== tag){ close(); html += `<${tag}>`; list = tag; }
+      html += '<li>'+inline((ol||ul)[1])+'</li>';
+    } else {
+      if(l.trim()){ close(); html += '<p>'+inline(l.replace(/^#+\s*/,''))+'</p>'; }
     }
   }
-  if(inList) html += '</ul>';
+  close();
   return html;
 }
 function sheet(title, body){
@@ -880,10 +884,19 @@ function topicContext(c, t){
   return {konu:t.name, ozet:t.summary, ana_noktalar:t.key_points, kavramlar:t.terms, formuller:t.formulas,
     slayt_gorselleri:arr(t.visuals).map(v=>v.caption), cikmis_sorular:qs};
 }
-function openAsk(c, title, context, quick, autoText, autoParts){
+const SOLVE_RULES = `Bir soruyu çözerken cevabı asla tek başına verme; çözümün NASIL yapıldığını öğret. Şu yapıyı kullan (her başlık ayrı satırda, kalın):
+**Soru ne istiyor?** tek cümle.
+**Verilenler:** madde madde (sözel soruda: sorudaki anahtar kavramlar).
+**Kullanacağımız bilgi / formül:** hangi kavram ya da formül ve NEDEN bu seçildi.
+**Çözüm adımları:** numaralı adımlar (1., 2., 3.). Her adımda ne yaptığını VE neden yaptığını yaz; ara işlemleri, sayıları ve birimleri göster; hiçbir adımı atlama. Sözel sorularda cevabı mantık zinciriyle adım adım kur.
+**Sonuç:** net cevap. Çoktan seçmeliyse doğru şıkkı ve diğer şıkların neden yanlış olduğunu kısaca yaz.
+**Püf noktası:** bu tip sorularda dikkat edilecek şey ya da sık yapılan hata.
+Takip sorularında da aynı açıklayıcılıkla, adımları göstererek cevap ver.`;
+function openAsk(c, title, context, quick, autoText, autoParts, mode){
   if(!needKey()) return;
   const system = `Sen sabırlı ve samimi bir üniversite özel hocasısın. Ders: "${c.name}"${c.instructor?` (Hoca: ${c.instructor})`:''}.
-Öğrenci görsel öğreniyor ve uzun metin okumayı sevmiyor. Cevapların kısa ve sade Türkçe olsun: kısa maddeler, somut örnek, günlük hayattan benzetme kullan. Gerekirse adım adım anlat. En önemli kelimeleri **kalın** yaz. Başlık kullanma. Formülleri LaTeX ya da $ işareti kullanmadan düz metinle yaz (ör. V = I × R).
+Öğrenci görsel öğreniyor ve uzun paragraf okumayı sevmiyor. Sade Türkçe, kısa maddeler, somut örnek ve günlük hayattan benzetme kullan. En önemli kelimeleri **kalın** yaz. # ile başlık kullanma. Formülleri LaTeX ya da $ işareti kullanmadan düz metinle yaz (ör. V = I × R).
+${mode==='solve' ? SOLVE_RULES : 'Cevapların kısa olsun; gerekirse adım adım anlat.'}
 Önce aşağıdaki bilgilere dayan; dersin genel bilgisini de kullanabilirsin ama emin olmadığın şeyi uydurma.
 Bağlam: ${JSON.stringify(context)}`;
   const history = [];
@@ -918,8 +931,8 @@ function askQuestion(c, q){
   openAsk(c, `${examLabel(q._doc)} · Soru ${str(q.no)}`,
     {soru:q.text, konu:q.topic, tip:q.qtype, puan:q.points, ipucu:q.hint,
      konu_bilgisi: (()=>{ const t = courseTopics(c.id).find(x=>norm(x.name)===norm(q.topic)); return t ? topicContext(c,t) : null; })()},
-    ['Daha basit anlat','Bu konuyu nereden çalışmalıyım?','Benzer bir soru sor'],
-    'Bu soruyu adım adım çöz ve neden öyle olduğunu kısaca açıkla.');
+    ['Bu adımı anlamadım, daha basit anlat','Bu konuyu nereden çalışmalıyım?','Benzer bir soru sor'],
+    'Bu soruyu çöz. Çözümün nasıl yapıldığını adım adım, her adımın nedeniyle birlikte anlat.', null, 'solve');
 }
 function openSolver(c){
   if(!needKey()) return;
@@ -934,8 +947,8 @@ function openSolver(c){
       close();
       const parts = await Promise.all(files.map(async f=>{ try { return await fileToPart(await imageToJpeg(f)); } catch { return fileToPart(f); } }));
       openAsk(c, 'Soru çözümü', {ders_konulari: allTopicNames(c.id)},
-        ['Daha basit anlat','Bu hangi konudan?','Benzer bir soru sor'],
-        text ? `${text}\n\nBu soruyu adım adım çöz ve kısaca açıkla.` : 'Fotoğraftaki soruyu adım adım çöz ve kısaca açıkla.', parts);
+        ['Bu adımı anlamadım, daha basit anlat','Bu hangi konudan?','Benzer bir soru sor'],
+        (text ? `${text}\n\n` : 'Fotoğraftaki soruyu ') + 'çöz. Çözümün nasıl yapıldığını adım adım, her adımın nedeniyle birlikte anlat.', parts, 'solve');
     }}, 'Çöz')]);
 }
 function pickList(res, ...keys){
@@ -1027,7 +1040,7 @@ Aşağıdaki konulardan ${n} soruluk çoktan seçmeli bir quiz hazırla. Konuda 
 Kurallar: sade Türkçe; her soruda 4 şık; yanlış şıklar mantıklı görünsün ama kesin yanlış olsun; tek doğru cevap; kolay, orta ve zor karışık; konular arasında dengeli dağıt; doğru şıkkın yeri rastgele olsun.
 Konular: ${JSON.stringify(topics.map(t=>topicContext(c,t)))}
 SADECE şu JSON'u döndür:
-{"questions":[{"q":"soru metni","options":["şık","şık","şık","şık"],"answer":0,"explanation":"doğru cevabın nedeni, 1-2 kısa cümle","topic":"konu adı"}]}
+{"questions":[{"q":"soru metni","options":["şık","şık","şık","şık"],"answer":0,"explanation":"çözüm yolu: doğru cevaba nasıl ulaşıldığını 2-4 kısa cümleyle adım adım anlat (hesap varsa ara işlemleri göster) ve gerekirse yanlış şıkların neden yanlış olduğunu kısaca belirt","topic":"konu adı"}]}
 "answer" doğru şıkkın 0'dan başlayan sırasıdır.`;
 }
 async function startQuiz(c, topics, n, title){
@@ -1059,7 +1072,7 @@ async function startQuiz(c, topics, n, title){
   const show = ()=>{
     if(i >= qs.length) return finish();
     const q = qs[i]; let answered = false;
-    const exp = h('div',{class:'exp', hidden:true}, q.explanation);
+    const exp = h('div',{class:'exp', hidden:true}); exp.innerHTML = mdLite(str(q.explanation));
     const nextBtn = h('button',{class:'btn primary', hidden:true, onclick:()=>{ i++; show(); }}, i===qs.length-1 ? 'Sonucu gör' : 'Sonraki soru');
     const opts = q.options.map((o,k)=>h('button',{class:'opt', onclick:()=>{
       if(answered) return; answered = true;
