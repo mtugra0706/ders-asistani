@@ -245,13 +245,49 @@ function toast(msg, bad=false){
   $('#toast').append(t);
   setTimeout(()=>t.remove(), bad ? 7000 : 3500);
 }
+function fmtDur(ms){ const sec = Math.max(1, Math.round(ms/1000)); return sec < 60 ? sec+' sn' : Math.round(sec/60)+' dk'; }
+function fmtClock(ms){ const sec = Math.floor(ms/1000); return Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0'); }
+function rateGet(k, def){ try { return {...def, ...(JSON.parse(localStorage.getItem(k))||{})}; } catch { return {...def}; } }
+function rateLearn(k, def, pages, ms){
+  const r = rateGet(k, def);
+  const per = Math.min(20000, Math.max(150, (ms - r.base) / Math.max(1, pages)));
+  r.perPage = Math.round(r.perPage*0.6 + per*0.4);
+  try { localStorage.setItem(k, JSON.stringify(r)); } catch {}
+}
+async function countPages(files){
+  const out = [];
+  for (const f of files){
+    if((f.type||guessMime(f.name)) !== 'application/pdf'){ out.push(1); continue; }
+    try { const p = await openPdf(f); out.push(p.numPages); try { p.destroy?.(); } catch {} }
+    catch { out.push(Math.max(3, Math.round(f.size/150000))); }
+  }
+  return out;
+}
 function busy(msg){
   const txt = h('div',{}, msg);
-  const ov = h('div',{class:'overlay'}, h('div',{class:'busy'}, h('div',{class:'spin'}), txt,
-    h('div',{class:'small muted', style:{marginTop:'8px'}}, 'Bu birkaç dakika sürebilir, sayfayı kapatma.')));
+  const eta = h('div',{class:'small', style:{marginTop:'8px', fontWeight:600}});
+  const fill = h('div',{style:{width:'0%', transition:'width 1s linear'}});
+  const bar = h('div',{class:'qbar', hidden:true, style:{marginTop:'10px'}}, fill);
+  const ov = h('div',{class:'overlay'}, h('div',{class:'busy'}, h('div',{class:'spin'}), txt, eta, bar,
+    h('div',{class:'small muted', style:{marginTop:'8px'}}, 'Sayfayı kapatma.')));
   document.body.append(ov);
-  return { update:m=>{txt.textContent=m;}, done:()=>ov.remove() };
+  const t0 = Date.now(); let est = 0;
+  const tick = ()=>{
+    const el = Date.now() - t0;
+    if(!est){ eta.textContent = `Geçen süre: ${fmtClock(el)}`; return; }
+    const left = est - el;
+    eta.textContent = left > 4000 ? `Tahmini kalan: ~${fmtDur(left)} · Geçen: ${fmtClock(el)}` : `Neredeyse bitti… · Geçen: ${fmtClock(el)}`;
+    fill.style.width = Math.min(95, el/est*100) + '%';
+  };
+  const iv = setInterval(tick, 1000); tick();
+  return {
+    update:m=>{ txt.textContent = m; },
+    setEstimate:ms=>{ est = Math.max(3000, ms); bar.hidden = false; tick(); },
+    done:()=>{ clearInterval(iv); ov.remove(); }
+  };
 }
+const SLIDE_RATE = {base:6000, perPage:900};
+const EXAM_RATE = {base:8000, perPage:1500};
 function modal(title, body, actions){
   const ov = h('div',{class:'overlay'});
   const close = ()=>ov.remove();
@@ -624,9 +660,18 @@ function openSlideUpload(course){
       const pdfs = files.filter(f=>(f.type||guessMime(f.name))==='application/pdf');
       const imgs = files.filter(f=>!pdfs.includes(f));
       const jobs = [...pdfs.map(f=>[f]), ...(imgs.length?[imgs]:[])];
-      const b = busy('Hazırlanıyor…');
+      const b = busy('Süre hesaplanıyor…');
+      const sr = rateGet('da_rate_slide', SLIDE_RATE);
+      const jobPages = await Promise.all(jobs.map(async g=>(g.length===1 ? (await countPages(g))[0] : g.length)));
+      const jobMs = jobPages.map(n=>sr.base + n*sr.perPage);
+      const totalPages = jobPages.reduce((a,x)=>a+x, 0);
+      let estimate = Math.max(jobMs.reduce((a,x)=>a+x, 0) / Math.min(2, jobs.length), Math.max(...jobMs));
+      if(courseDocs(course.id,'exam').length) estimate += 7000;
+      b.setEstimate(estimate);
+      b.update(`${jobs.length} dosya · toplam ${totalPages} sayfa analiz ediliyor…`);
       let ok = 0, imgErr = null, done = 0, next = 0;
       const processJob = async (group)=>{
+        const jt0 = Date.now();
         b.update(jobs.length>1 ? `Slaytlar analiz ediliyor (${done}/${jobs.length} bitti)…` : `Slaytlar analiz ediliyor: ${group[0].name}`);
         let pdf = null;
         try {
@@ -658,6 +703,7 @@ function openSlideUpload(course){
           }
           await insertDoc({id:docId, course_id:course.id, kind:'slide', title:str(res.title) || group[0].name,
             data:{topics, files:group.map(f=>f.name), pages:maxPage}});
+          if(jobs.length===1) rateLearn('da_rate_slide', SLIDE_RATE, maxPage, Date.now()-jt0);
           ok++;
         } catch(e){ toast(group[0].name+': '+e.message, true); }
         try { pdf?.destroy?.(); } catch {}
@@ -690,6 +736,10 @@ function openExamUpload(course){
       const files = fp.files(); if(!files.length) return toast('Dosya seçmedin.', true);
       close();
       const b = busy('Sınav kağıdı okunuyor ve sorular analiz ediliyor…');
+      const er = rateGet('da_rate_exam', EXAM_RATE);
+      const pages = (await countPages(files)).reduce((a,x)=>a+x, 0);
+      b.setEstimate(er.base + pages*er.perPage);
+      const et0 = Date.now();
       try {
         const parts = [{text:examPrompt(course, allTopicNames(course.id))}, ...await Promise.all(files.map(fileToPart))];
         const res = await gemini(parts);
@@ -700,6 +750,7 @@ function openExamUpload(course){
           year: year.value.trim() || str(res.detected_year).trim() || null,
           exam_type: type.value || dt || null,
           data:{questions:qs, files:files.map(f=>f.name)}});
+        rateLearn('da_rate_exam', EXAM_RATE, pages, Date.now()-et0);
         toast(qs.length+' soru analiz edildi.');
       } catch(e){ toast(e.message, true); }
       b.done(); render();
