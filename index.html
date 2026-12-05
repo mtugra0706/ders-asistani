@@ -895,14 +895,18 @@ const SOLVE_RULES = `Bir soruyu çözerken cevabı asla tek başına verme; çö
 Takip sorularında da aynı açıklayıcılıkla, adımları göstererek cevap ver.`;
 const TUTOR_RULES = `Öğrenci bir soruyu ya da cevabı anlamadı; sana NEREDE takıldığını kendi cümleleriyle anlatacak.
 1) Önce onun takıldığı noktayı tek cümleyle kendi kelimelerinle tekrar et ("Yani şunu anlamadın: …").
-2) Sonra SADECE o noktaya odaklan: çok basit, adım adım, somut sayılı bir örnek ya da günlük hayattan benzetmeyle anlat. Gerekirse çözüm adımlarını numaralı (1., 2., 3.) ve her adımın nedeniyle göster.
+2) Sonra SADECE o noktaya, öğrencinin istediği şekilde odaklan. Matematik/hesap diyorsa sadece formül ve numaralı işlem adımları (1., 2., 3.) ver, her adımda sayıları ve ara sonucu göster; benzetme yapma. Kavram diyorsa basit tanım ve sayılı bir örnek ver.
 3) Öğrencinin seçtiği yanlış cevap varsa, onun neden mantıklı göründüğünü ve neden yanlış olduğunu açıkla.
 4) En sonda anlayıp anlamadığını kontrol etmek için tek, kısa bir kontrol sorusu sor.
-Öğrenci yine anlamazsa farklı bir yoldan (başka örnek, başka benzetme) anlat; aynı açıklamayı tekrarlama.`;
+Öğrenci yine anlamazsa aynı açıklamayı tekrarlama; daha küçük adımlara böl ya da başka bir sayısal örnekle göster.`;
 function openAsk(c, title, context, quick, autoText, autoParts, mode, placeholder){
   if(!needKey()) return;
   const system = `Sen sabırlı ve samimi bir üniversite özel hocasısın. Ders: "${c.name}"${c.instructor?` (Hoca: ${c.instructor})`:''}.
-Öğrenci görsel öğreniyor ve uzun paragraf okumayı sevmiyor. Sade Türkçe, kısa maddeler, somut örnek ve günlük hayattan benzetme kullan. En önemli kelimeleri **kalın** yaz. # ile başlık kullanma. Formülleri LaTeX ya da $ işareti kullanmadan düz metinle yaz (ör. V = I × R).
+EN ÖNEMLİ KURAL: Öğrenci ne istiyorsa TAM OLARAK onu anlat, istemediği şeyi ekleme.
+- "Matematiğini / hesabını / işlemini / formülünü anlamadım" derse: benzetme ve hikâye KULLANMA. Doğrudan formülü yaz, her sembolün ne olduğunu söyle, sayıları yerine koy ve işlemleri tek tek, ara sonuçlarıyla göster (ör. 200 ÷ 2 = 100). Her işlem satırında neden o işlemi yaptığını kısa bir yarım cümleyle yaz.
+- Kavramı anlamadıysa: kısa tanım + somut bir örnek ver.
+- Benzetmeyi SADECE öğrenci isterse ya da kavramı hiç anlamadığını söylerse kullan.
+Selamlama, övgü, "harika soru" gibi giriş cümleleri yazma; doğrudan konuya gir. Sade Türkçe, kısa maddeler. En önemli kelimeleri **kalın** yaz. # ile başlık kullanma. Formülleri LaTeX ya da $ işareti kullanmadan düz metinle yaz (ör. V = I × R).
 ${mode==='solve' ? SOLVE_RULES : mode==='tutor' ? TUTOR_RULES : 'Cevapların kısa olsun; gerekirse adım adım anlat.'}
 Önce aşağıdaki bilgilere dayan; dersin genel bilgisini de kullanabilirsin ama emin olmadığın şeyi uydurma.
 Bağlam: ${JSON.stringify(context)}`;
@@ -938,7 +942,7 @@ function askQuestion(c, q){
   openAsk(c, `${examLabel(q._doc)} · Soru ${str(q.no)}`,
     {soru:q.text, konu:q.topic, tip:q.qtype, puan:q.points, ipucu:q.hint,
      konu_bilgisi: (()=>{ const t = courseTopics(c.id).find(x=>norm(x.name)===norm(q.topic)); return t ? topicContext(c,t) : null; })()},
-    ['Bu adımı anlamadım, daha basit anlat','Bu konuyu nereden çalışmalıyım?','Benzer bir soru sor'],
+    ['Sadece matematiğini göster','Bu adımı anlamadım, daha basit anlat','Benzer bir soru sor'],
     'Bu soruyu çöz. Çözümün nasıl yapıldığını adım adım, her adımın nedeniyle birlikte anlat.', null, 'solve');
 }
 function openSolver(c){
@@ -954,7 +958,7 @@ function openSolver(c){
       close();
       const parts = await Promise.all(files.map(async f=>{ try { return await fileToPart(await imageToJpeg(f)); } catch { return fileToPart(f); } }));
       openAsk(c, 'Soru çözümü', {ders_konulari: allTopicNames(c.id)},
-        ['Bu adımı anlamadım, daha basit anlat','Bu hangi konudan?','Benzer bir soru sor'],
+        ['Sadece matematiğini göster','Bu adımı anlamadım, daha basit anlat','Benzer bir soru sor'],
         (text ? `${text}\n\n` : 'Fotoğraftaki soruyu ') + 'çöz. Çözümün nasıl yapıldığını adım adım, her adımın nedeniyle birlikte anlat.', parts, 'solve');
     }}, 'Çöz')]);
 }
@@ -1037,7 +1041,7 @@ async function startCards(c, topics, title){
         h('button',{class:'btn primary', onclick:()=>{ known++; i++; show(); }}, 'Biliyordum'),
         h('button',{class:'btn', onclick:()=>{ const t = topicByName(c, card.topic);
           explainMore(c, {kart_sorusu:card.q, kart_cevabi:card.a, konu_bilgisi: t ? topicContext(c,t) : card.topic}, 'Bu kartı anlamadım',
-            ['Daha basit anlat','Bir örnekle anlat','Neden böyle?']); }}, 'Anlamadım, anlat'));
+            ['Sadece matematiğini göster','Daha basit anlat','Bir örnekle anlat']); }}, 'Anlamadım, anlat'));
       const reveal = h('button',{class:'btn primary', style:{marginTop:'14px'}, onclick:()=>{ ans.hidden = false; judge.hidden = false; reveal.remove(); }}, 'Cevabı gör');
       body.replaceChildren(
         h('div',{class:'row small muted'}, `Kart ${i+1}/${list.length}`, h('div',{class:'spacer'}), card.topic ? h('span',{class:'chip'}, card.topic) : null),
@@ -1097,8 +1101,8 @@ async function startQuiz(c, topics, n, title){
         ogrencinin_cevabi: picked>=0 ? L(picked) : null, ogrenci_dogru_mu: picked===q.answer,
         verilen_aciklama:q.explanation, konu_bilgisi: t ? topicContext(c,t) : q.topic},
         'Bu soruyu anlamadım',
-        picked!==q.answer ? ['Neden benim şıkkım yanlış?','Çözümü daha basit anlat','Bu konuyu baştan anlat','Benzer bir soru sor']
-                          : ['Doğru yaptım ama nedenini bilmiyorum','Çözümü daha basit anlat','Benzer bir soru sor']);
+        picked!==q.answer ? ['Sadece matematiğini göster','Neden benim şıkkım yanlış?','Çözümü daha basit anlat','Benzer bir soru sor']
+                          : ['Sadece matematiğini göster','Doğru yaptım ama nedenini bilmiyorum','Benzer bir soru sor']);
     }}, 'Anlamadım, bana anlat');
     const opts = q.options.map((o,k)=>h('button',{class:'opt', onclick:()=>{
       if(answered) return; answered = true; picked = k;
