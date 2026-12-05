@@ -938,6 +938,40 @@ function openSolver(c){
         text ? `${text}\n\nBu soruyu adım adım çöz ve kısaca açıkla.` : 'Fotoğraftaki soruyu adım adım çöz ve kısaca açıkla.', parts);
     }}, 'Çöz')]);
 }
+function pickList(res, ...keys){
+  if(Array.isArray(res)) return res;
+  if(!res || typeof res!=='object') return [];
+  for (const k of keys) if(Array.isArray(res[k])) return res[k];
+  for (const v of Object.values(res)){
+    if(Array.isArray(v) && v.length && typeof v[0]==='object') return v;
+    if(v && typeof v==='object' && !Array.isArray(v)){ const inner = pickList(v, ...keys); if(inner.length) return inner; }
+  }
+  return [];
+}
+const pickStr = (o, ...keys)=>{ for (const k of keys){ const v = o?.[k]; if(v!=null && str(v).trim()) return str(v).trim(); } return ''; };
+function normCards(res){
+  return pickList(res, 'cards','kartlar','flashcards','items').map(x=>({
+    q: pickStr(x, 'q','question','soru','front','on'),
+    a: pickStr(x, 'a','answer','cevap','yanit','yanıt','back','arka'),
+    topic: pickStr(x, 'topic','konu')
+  })).filter(x=>x.q && x.a);
+}
+function normQuiz(res){
+  return pickList(res, 'questions','sorular','quiz','items').map(x=>{
+    let options = x.options || x.choices || x.secenekler || x.seçenekler || x.siklar || x.şıklar || [];
+    if(!Array.isArray(options) && typeof options==='object') options = Object.values(options);
+    options = options.map(o=>typeof o==='object' ? pickStr(o, 'text','metin','option') : str(o)).map(o=>o.replace(/^[A-Fa-f][).:-]\s+/, ''));
+    let ans = x.answer ?? x.correct ?? x.dogru ?? x.doğru ?? x.cevap ?? x.correct_index;
+    let idx = parseInt(ans);
+    if(isNaN(idx) && typeof ans==='string'){
+      const t = ans.trim();
+      if(/^[A-Fa-f]$/.test(t)) idx = t.toUpperCase().charCodeAt(0) - 65;
+      else idx = options.findIndex(o=>norm(o)===norm(t.replace(/^[A-Fa-f][).:-]\s+/, '')));
+    }
+    return {q: pickStr(x, 'q','question','soru'), options, answer: idx,
+      explanation: pickStr(x, 'explanation','aciklama','açıklama','neden'), topic: pickStr(x, 'topic','konu')};
+  }).filter(q=>q.q && q.options.length>=2 && q.answer>=0 && q.answer<q.options.length);
+}
 function cardsPrompt(c, topics){
   return `Ders: "${c.name}". Aşağıdaki konuyu/konuları öğrenciye çok hızlı öğretmek için soru-cevap kartları hazırla.
 Kurallar: ${topics.length>1 ? '12' : '8'} kart; kolaydan zora sırala (önce temel kavramlar, sonra ilişkiler, en son sınav tarzı sorular); çıkmışlarda sorulan noktaları mutlaka kapsa.
@@ -952,8 +986,10 @@ async function startCards(c, topics, title){
   const close = sheet(title, body);
   let cards;
   try {
-    const res = await gemini([{text:cardsPrompt(c, topics)}]);
-    cards = arr(res.cards).filter(x=>str(x.q) && str(x.a));
+    for (let attempt=0; attempt<2 && !(cards||[]).length; attempt++){
+      const res = await gemini([{text:cardsPrompt(c, topics)}]);
+      cards = normCards(res);
+    }
     if(!cards.length) throw new Error('Kartlar oluşturulamadı, tekrar dene.');
   } catch(e){ body.replaceChildren(h('div',{class:'err'}, e.message)); return; }
   const run = list=>{
@@ -1001,9 +1037,10 @@ async function startQuiz(c, topics, n, title){
   const close = sheet(title, body);
   let qs;
   try {
-    const res = await gemini([{text:quizPrompt(c, topics, n)}]);
-    qs = arr(res.questions).map(q=>({...q, answer:parseInt(q.answer)}))
-      .filter(q=>str(q.q) && arr(q.options).length>=2 && q.answer>=0 && q.answer<q.options.length);
+    for (let attempt=0; attempt<2 && !(qs||[]).length; attempt++){
+      const res = await gemini([{text:quizPrompt(c, topics, n)}]);
+      qs = normQuiz(res);
+    }
     if(!qs.length) throw new Error('Quiz oluşturulamadı, tekrar dene.');
   } catch(e){ body.replaceChildren(h('div',{class:'err'}, e.message)); return; }
   let i = 0, score = 0; const wrong = [];
