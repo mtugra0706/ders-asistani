@@ -478,7 +478,7 @@ async function gemini(parts, opts={}){
   for (const model of models){
     const body = {
       contents:[{role:'user', parts}],
-      generationConfig:{temperature:0.2, maxOutputTokens:32768, responseMimeType:'application/json'}
+      generationConfig:{temperature:opts.temperature ?? 0.2, maxOutputTokens:32768, responseMimeType:'application/json'}
     };
     for (let attempt=0; attempt<2; attempt++){
       let r, j;
@@ -1091,11 +1091,24 @@ async function startCards(c, topics, title){
   };
   run(cards);
 }
-function quizPrompt(c, topics, n){
+function qTokens(v){ return new Set(simpTxt(v).split(' ').filter(w=>w.length>2)); }
+function similarQ(a, b){
+  const A = qTokens(a), B = qTokens(b); if(!A.size || !B.size) return false;
+  let inter = 0; for (const w of A) if(B.has(w)) inter++;
+  return inter / Math.min(A.size, B.size) >= 0.7;
+}
+const qKey = q=>q.type==='match' ? `${q.q} ${q.pairs.map(p=>p.left+' '+p.right).join(' ')}` : q.type==='fill' ? `${q.q} ${q.answer}` : q.q;
+function loadQHist(cid){ try { return JSON.parse(localStorage.getItem('da_qhist_'+cid)) || []; } catch { return []; } }
+function saveQHist(cid, list){ try { localStorage.setItem('da_qhist_'+cid, JSON.stringify(list.slice(-250))); } catch {} }
+function quizPrompt(c, topics, n, avoid=[], counts={}){
   const style = courseQuestions(c.id).slice(-12).map(q=>({tip:q.qtype, soru:str(q.text).slice(0,220)}));
   const ctx = topics.map(t=>({konu:t.name, ozet:t.summary, ana_noktalar:t.key_points, kavramlar:t.terms, formuller:t.formulas}));
+  const avoidTxt = avoid.length ? `
+DAHA ÖNCE SORULANLAR: Aşağıdaki soruları ve benzerlerini KESİNLİKLE tekrar sorma. Aynı bilgiyi farklı kelimelerle de sorma. Bunların yerine konuların başka alt başlıklarından, başka kavramlardan ve başka açılardan (tanım, neden-sonuç, karşılaştırma, uygulama, hesap, örnek) yeni sorular üret.
+${JSON.stringify(avoid.map(x=>str(x).slice(0,140)))}
+Daha önce soru sayısı (konu: kaç soru sorulduğu): ${JSON.stringify(counts)}. Az sorulan konulara ve henüz değinilmemiş ana noktalara ağırlık ver.` : '';
   return `Sen bu dersin hocası gibi soru hazırlayan bir sınav uzmanısın. Ders: "${c.name}"${c.instructor?` (Hoca: ${c.instructor})`:''}.
-${n} soruluk bir quiz hazırla.
+${n} soruluk bir quiz hazırla.${avoidTxt}
 KAPSAM: Soruları aşağıdaki konuların TAMAMINA dengeli dağıt. Çıkmışlarda hiç sorulmamış konulardan ve ayrıntılardan da mutlaka sor; sadece daha önce sorulan noktalara odaklanma.${topics.length<=n ? ' Her konudan en az bir soru olsun.' : ''}
 TARZ: "hoca_tarzi" listesi SADECE hocanın soru sorma tarzını (dil, zorluk, ayrıntı düzeyi, hesap mı yorum mu) anlaman içindir. Bu soruların içeriğini tekrar sorma.${style.length ? '' : ' (Liste boşsa standart üniversite sınavı tarzında sor.)'}
 SORU TİPLERİ karışık olsun: yaklaşık yarısı çoktan seçmeli (4 şık), dörtte biri boşluk doldurma, dörtte biri eşleştirme. Tipler arka arkaya aynı gelmesin.
@@ -1115,13 +1128,25 @@ async function startQuiz(c, topics, n, title){
   if(!topics.length) return toast('Quiz için önce slayt yükle.', true);
   const body = h('div',{}, h('div',{class:'center-small muted'}, h('div',{class:'spin'}), 'Sorular hazırlanıyor…'));
   const close = sheet(title, body);
-  let qs;
+  let qs = [];
   try {
-    for (let attempt=0; attempt<2 && !(qs||[]).length; attempt++){
-      const res = await gemini([{text:quizPrompt(c, topics, n)}], {timeout:40000});
-      qs = normQuiz(res);
+    const hist = loadQHist(c.id);
+    const names = new Set(topics.map(t=>norm(t.name)));
+    const relevant = hist.filter(x=>!x.topic || names.has(norm(x.topic))).slice(-80);
+    const counts = {}; for (const t of topics) counts[t.name] = 0;
+    for (const x of hist) if(x.topic && counts[x.topic]!==undefined) counts[x.topic]++;
+    for (let attempt=0; attempt<3 && qs.length < n; attempt++){
+      const avoid = [...relevant.map(x=>x.q), ...qs.map(qKey)];
+      const res = await gemini([{text:quizPrompt(c, topics, n - qs.length + (attempt ? 2 : 0), avoid, counts)}], {timeout:40000, temperature:0.9});
+      for (const q of normQuiz(res)){
+        if(qs.length >= n) break;
+        const k = qKey(q);
+        if(avoid.some(a=>similarQ(a, k)) || qs.some(x=>similarQ(qKey(x), k))) continue;
+        qs.push(q);
+      }
     }
     if(!qs.length) throw new Error('Quiz oluşturulamadı, tekrar dene.');
+    saveQHist(c.id, [...hist, ...qs.map(q=>({q:qKey(q), topic:q.topic}))]);
   } catch(e){ body.replaceChildren(h('div',{class:'err'}, e.message)); return; }
   let i = 0, score = 0; const wrong = [];
   const typeName = {mcq:'Çoktan seçmeli', fill:'Boşluk doldurma', match:'Eşleştirme'};
