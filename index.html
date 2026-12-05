@@ -1184,7 +1184,7 @@ const TIMER_KEY = 'da_timer';
 function timerState(){ try { return JSON.parse(localStorage.getItem(TIMER_KEY)); } catch { return null; } }
 function setTimerState(t){ try { t ? localStorage.setItem(TIMER_KEY, JSON.stringify(t)) : localStorage.removeItem(TIMER_KEY); } catch {} }
 function timerElapsed(t){ return t ? t.acc + (t.paused ? 0 : Date.now() - t.runStart) : 0; }
-function fmtHM(min){ min = Math.round(min); const hh = Math.floor(min/60), mm = min%60; return hh ? `${hh} sa ${mm} dk` : `${mm} dk`; }
+function fmtHM(min){ min = Math.max(0, Math.round(min)); const hh = Math.floor(min/60), mm = min%60; return hh ? (mm ? `${hh} sa ${mm} dk` : `${hh} sa`) : `${mm} dk`; }
 function fmtTimer(ms){ const x = Math.max(0, Math.floor(ms/1000)); const hh = Math.floor(x/3600), mm = Math.floor(x%3600/60), ss = x%60;
   return (hh ? hh+':'+String(mm).padStart(2,'0') : String(mm).padStart(2,'0')) + ':' + String(ss).padStart(2,'0'); }
 function dayKey(d){ const x = new Date(d); return x.getFullYear()+'-'+String(x.getMonth()+1).padStart(2,'0')+'-'+String(x.getDate()).padStart(2,'0'); }
