@@ -441,20 +441,22 @@ function parseJSON(text){
   return null;
 }
 let MODEL_LIST = null;
-const BUSY_MS = 10*60*1000;
+const BUSY_MS = 3*60*1000;
 function busyMap(){ try { return JSON.parse(localStorage.getItem('da_busy')||'{}'); } catch { return {}; } }
 function markBusy(model){ try { const m = busyMap(); m[model] = Date.now(); localStorage.setItem('da_busy', JSON.stringify(m)); } catch {} }
 function rememberModel(model){ S.workingModel = model; try { localStorage.setItem('da_model', model); } catch {} }
 async function candidateModels(key){
   if(!MODEL_LIST) MODEL_LIST = (await listModels(key)).map(m=>m.id);
-  let saved = null; try { saved = localStorage.getItem('da_model'); } catch {}
-  const all = [...new Set([S.settings.model, S.workingModel, saved, ...MODEL_LIST].filter(Boolean))];
+  // önce kullanıcının seçtiği model, sonra hız sırası (Lite modeller önde)
+  const all = [...new Set([S.settings.model, ...MODEL_LIST].filter(Boolean))];
   const busy = busyMap(), now = Date.now();
   const free = all.filter(m=>!(busy[m] && now-busy[m] < BUSY_MS));
   const rest = all.filter(m=>!free.includes(m));
   return [...free, ...rest].slice(0,8);
 }
-async function gemini(parts){
+async function gemini(parts, opts={}){
+  const hasFile = parts.some(p=>p.inline_data);
+  const timeoutMs = opts.timeout || (hasFile ? 150000 : 25000);
   const key = S.settings.gemini_key;
   if(!key) throw new Error('Önce Ayarlar\'dan Gemini anahtarını ekle.');
   const models = await candidateModels(key);
@@ -466,14 +468,21 @@ async function gemini(parts){
       generationConfig:{temperature:0.2, maxOutputTokens:32768, responseMimeType:'application/json'}
     };
     for (let attempt=0; attempt<2; attempt++){
-      let r;
+      let r, j;
+      const ac = new AbortController(); const timer = setTimeout(()=>ac.abort(), timeoutMs);
       try {
         r = await fetch(`${GBASE}/models/${encodeURIComponent(model)}:generateContent`, {
-          method:'POST', headers:{'content-type':'application/json','x-goog-api-key':key}, body:JSON.stringify(body)
+          method:'POST', headers:{'content-type':'application/json','x-goog-api-key':key}, body:JSON.stringify(body), signal:ac.signal
         });
-      } catch(e){ lastErr = 'Gemini\'ye bağlanılamadı: ' + e.message; break; }
+        if(r.ok) j = await r.json();
+      } catch(e){
+        clearTimeout(timer);
+        if(e.name==='AbortError'){ markBusy(model); lastErr = 'Gemini çok yavaş cevap verdi, başka model denendi.'; }
+        else lastErr = 'Gemini\'ye bağlanılamadı: ' + e.message;
+        break;
+      }
+      clearTimeout(timer);
       if(r.ok){
-        const j = await r.json();
         const cand = j.candidates?.[0];
         const text = arr(cand?.content?.parts).filter(p=>!p.thought).map(p=>p.text||'').join('');
         if(!text){ lastErr = 'Gemini boş cevap döndü (' + (cand?.finishReason || j.promptFeedback?.blockReason || 'bilinmiyor') + ').'; break; }
@@ -490,8 +499,9 @@ async function gemini(parts){
       }
       lastErr = friendlyErr(r.status, msg);
       if(/geçersiz|çok büyük/.test(lastErr) || r.status===401 || r.status===403) throw new Error(lastErr);
+      if((r.status===503 || r.status===500) && attempt===0 && /lite/.test(model)){ await sleep(1200); continue; }
       if(r.status===503 || r.status===500 || r.status===429 || r.status===404) markBusy(model);
-      break; // yoğun / kota / bulunamadı: beklemeden sıradaki modele geç
+      break; // yoğun / kota / bulunamadı: sıradaki modele geç
     }
   }
   throw new Error(lastErr || 'Gemini şu an yanıt vermiyor, biraz sonra tekrar dene.');
@@ -801,12 +811,14 @@ async function geminiStream(contents, system, onText){
   let lastErr = '';
   for (const model of models){
     let r;
+    const ac = new AbortController(); const timer = setTimeout(()=>ac.abort(), contents.some(m=>arr(m.parts).some(p=>p.inline_data)) ? 60000 : 20000);
     try {
       r = await fetch(`${GBASE}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
         method:'POST', headers:{'content-type':'application/json','x-goog-api-key':key},
-        body:JSON.stringify({contents, systemInstruction:{parts:[{text:system}]}, generationConfig:{temperature:0.4}})
+        body:JSON.stringify({contents, systemInstruction:{parts:[{text:system}]}, generationConfig:{temperature:0.4}}), signal:ac.signal
       });
-    } catch(e){ lastErr = 'Gemini\'ye bağlanılamadı: ' + e.message; continue; }
+    } catch(e){ clearTimeout(timer); if(e.name==='AbortError') markBusy(model); lastErr = 'Gemini\'ye bağlanılamadı: ' + e.message; continue; }
+    clearTimeout(timer);
     if(!r.ok){
       const msg = await r.text();
       lastErr = friendlyErr(r.status, msg);
