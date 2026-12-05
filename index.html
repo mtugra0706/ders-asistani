@@ -64,6 +64,9 @@ h3{font-size:15px;margin:0 0 6px}
 .qtext.blanks{font-weight:500}
 .blank-in{display:inline-block;width:130px;margin:0 4px;padding:3px 8px;border:none;border-bottom:2px solid var(--accent);background:var(--surface-2);border-radius:6px 6px 0 0;font:inherit;font-weight:600}
 .opts{display:grid;gap:8px}
+.qfig{margin:0 0 12px;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#fff}
+.qfig img{display:block;width:100%;max-height:520px;object-fit:contain;cursor:zoom-in}
+.qfig.small img{max-height:260px}
 .opt{text-align:left;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);cursor:pointer;font:inherit;color:inherit}
 .opt:hover:not(:disabled){border-color:var(--accent)}
 .opt.sel{border-color:var(--accent);background:var(--surface-2)}
@@ -564,10 +567,11 @@ Slaytları mantıklı konulara böl (genelde 3-12 konu). Konu adlarını SADECE 
  ]
 }`;
 }
-function examPrompt(course, topics){
+function examPrompt(course, topics, pageCount){
   return `Sen bir üniversite sınav analistisin. Ders: "${course.name}"${course.instructor?` (Hoca: ${course.instructor})`:''}.
-Ekteki çıkmış sınav kağıdını (PDF ya da fotoğraf, el yazısı olabilir) oku ve her soruyu ayrı ayrı çıkar. Açık uçlu bir sorunun alt soruları (3a, 3b gibi) ayrı soru olarak yazılabilir; "no" alanına "3a" gibi yaz.
+Ekteki çıkmış sınav kağıdını oku${pageCount ? ` (${pageCount} sayfa, her görselin önünde sayfa numarası yazıyor)` : ''}; el yazısı olabilir. Her soruyu ayrı ayrı çıkar. Soru metnini ve sayıları kağıtta yazdığı gibi, birimleriyle, eksiksiz yaz; sayısal bir soruyu sözel hale getirme. Açık uçlu bir sorunun alt soruları (3a, 3b gibi) ayrı soru olarak yazılabilir; "no" alanına "3a" gibi yaz.
 ÖNEMLİ: Çoktan seçmeli sorunun şıkları (A, B, C, D, E) ayrı soru DEĞİLDİR; şıkları "options" dizisine kağıttaki sırayla, harfsiz ve tam metin olarak yaz. Doğru/Yanlış sorusunda options ["Doğru","Yanlış"] olsun. Boşluk doldurmada her boşluğu soru metninde [boşluk] diye yaz. Eşleştirmede sol ve sağ sütunu "match" alanına yaz. Kağıtta doğru cevap işaretliyse ya da cevap anahtarı varsa "answer" alanına yaz, yoksa boş bırak; cevabı sen tahmin etme.
+"region.box_2d": sorunun sayfadaki yeri, 0-1000 ölçeğinde [üst, sol, alt, sağ]. Soru numarasından başlayıp soru metnini ve şeklini/grafiğini TAMAMEN kapsasın; çözüm, cevap ve el yazısı notları dışarıda kalsın. Alt sorular (3a, 3b) aynı şekli kullanıyorsa ikisine de şekli içeren aynı bölgeyi ver.
 Konu listesi (soruyu en uygun konuya eşle, uygun yoksa yeni kısa bir konu adı ver): ${JSON.stringify(topics)}
 SADECE şu JSON'u döndür:
 {
@@ -586,7 +590,10 @@ SADECE şu JSON'u döndür:
    "hint": "Bu soruyu çözmek için bilinmesi gereken şey, tek kısa cümle",
    "options": ["çoktan seçmeli / doğru-yanlış ise şıklar, harfsiz; değilse []"],
    "match": {"left":["eşleştirme ise sol sütun"], "right":["sağ sütun"]},
-   "answer": "kağıtta belirtilen doğru cevap (şık harfi, metin ya da boşlukların cevapları); yoksa boş"
+   "answer": "kağıtta belirtilen doğru cevap (şık harfi, metin ya da boşlukların cevapları); yoksa boş",
+   "solution": "kağıtta bu sorunun çözümü yazıyorsa adımları ve sonucu kısaca; yoksa boş",
+   "has_figure": true ya da false (soruda şekil, grafik, tablo, devre, diyagram varsa true),
+   "region": {"page": sorunun bulunduğu sayfa numarası (1'den başlar), "box_2d": [ymin, xmin, ymax, xmax]}
   }
  ]
 }`;
@@ -644,7 +651,69 @@ async function uploadSlideImage(path, blob){
   if(error) throw error;
   return path;
 }
-function docImagePaths(d){ return arr(d.data?.topics).flatMap(t=>arr(t.visuals).map(v=>v.path)).filter(Boolean); }
+function docImagePaths(d){ return [...arr(d.data?.topics).flatMap(t=>arr(t.visuals).map(v=>v.path)), ...arr(d.data?.questions).flatMap(q=>[q.image, q.page_image]), ...arr(d.data?.pages_img)].filter((p,i,a)=>p && a.indexOf(p)===i); }
+async function signedUrl(path){
+  if(!path) return null;
+  const now = Date.now(), c = urlCache.get(path);
+  if(c?.exp > now) return c.url;
+  const {data} = await sb.storage.from('slides').createSignedUrl(path, 3600);
+  if(!data?.signedUrl) return null;
+  urlCache.set(path, {url:data.signedUrl, exp:now + 3500e3}); return data.signedUrl;
+}
+async function pathToPart(path){
+  try { const u = await signedUrl(path); if(!u) return null; const b = await (await fetch(u)).blob(); return await fileToPart(new File([b], 'sekil.jpg', {type:'image/jpeg'})); }
+  catch { return null; }
+}
+async function examPages(files){
+  const pages = [];
+  for (const f of files){
+    if((f.type||guessMime(f.name)) === 'application/pdf'){
+      const pdf = await openPdf(f);
+      for (let n=1; n<=pdf.numPages; n++) pages.push(await pdfPageToJpeg(pdf, n));
+      try { pdf.destroy?.(); } catch {}
+    } else pages.push(await imageToJpeg(f));
+  }
+  return pages;
+}
+async function cropRows(blob, box){
+  const b = arr(box).map(Number); if(b.length!==4 || !(b[2] > b[0])) return null;
+  const bmp = await createImageBitmap(blob);
+  const y0 = Math.max(0, b[0]-30), y1 = Math.min(1000, b[2]+30);
+  const sy = Math.round(bmp.height*y0/1000), sh = Math.round(bmp.height*(y1-y0)/1000);
+  if(sh < 60) return null;
+  const cv = document.createElement('canvas'); cv.width = bmp.width; cv.height = sh;
+  const ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0,0,cv.width,cv.height);
+  ctx.drawImage(bmp, 0, sy, bmp.width, sh, 0, 0, bmp.width, sh);
+  return canvasToJpeg(cv);
+}
+async function analyzeExam(course, files, docId){
+  const pages = await examPages(files);
+  if(!pages.length) throw new Error('Dosya okunamadı.');
+  const parts = [{text:examPrompt(course, allTopicNames(course.id), pages.length)}];
+  for (let k=0; k<pages.length; k++){
+    parts.push({text:`--- Sayfa ${k+1} ---`});
+    parts.push(await fileToPart(new File([pages[k]], `sayfa${k+1}.jpg`, {type:'image/jpeg'})));
+  }
+  const res = await gemini(parts);
+  const qs = arr(res.questions);
+  if(!qs.length) throw new Error('Kağıtta soru bulunamadı. Dosya net mi?');
+  const base = `${S.user.id}/exam-${docId}`;
+  const pagePaths = [];
+  await Promise.all(pages.map(async (b,k)=>{ try { pagePaths[k] = await uploadSlideImage(`${base}/p${k+1}.jpg`, b); } catch {} }));
+  await Promise.all(qs.map(async (q, idx)=>{
+    const r = q.region || {}; const p = parseInt(r.page);
+    delete q.image; delete q.page_image;
+    if(p >= 1 && p <= pages.length){
+      if(pagePaths[p-1]) q.page_image = pagePaths[p-1];
+      if(q.has_figure === true || q.has_figure === 'true'){
+        try { const cb = await cropRows(pages[p-1], r.box_2d || r.box); if(cb) q.image = await uploadSlideImage(`${base}/q${idx+1}.jpg`, cb); } catch {}
+        if(!q.image && pagePaths[p-1]) q.image = pagePaths[p-1];
+      }
+    }
+    delete q.region;
+  }));
+  return {res, qs, pagePaths:pagePaths.filter(Boolean)};
+}
 async function removeImages(paths){
   if(!paths.length) return;
   try { await sb.storage.from('slides').remove(paths); } catch {}
@@ -781,15 +850,13 @@ function openExamUpload(course){
       b.setEstimate(er.base + pages*er.perPage);
       const et0 = Date.now();
       try {
-        const parts = [{text:examPrompt(course, allTopicNames(course.id))}, ...await Promise.all(files.map(fileToPart))];
-        const res = await gemini(parts);
-        const qs = arr(res.questions);
-        if(!qs.length) throw new Error('Kağıtta soru bulunamadı. Fotoğraf net mi?');
+        const docId = crypto.randomUUID();
+        const {res, qs, pagePaths} = await analyzeExam(course, files, docId);
         const dt = EXAM_TYPES.find(t=>norm(t)===norm(res.detected_type));
-        await insertDoc({course_id:course.id, kind:'exam', title:str(res.exam_title) || files[0].name,
+        await insertDoc({id:docId, course_id:course.id, kind:'exam', title:str(res.exam_title) || files[0].name,
           year: year.value.trim() || str(res.detected_year).trim() || null,
           exam_type: type.value || dt || null,
-          data:{questions:qs, files:files.map(f=>f.name)}});
+          data:{questions:qs, files:files.map(f=>f.name), pages_img:pagePaths}});
         rateLearn('da_rate_exam', EXAM_RATE, pages, Date.now()-et0);
         toast(qs.length+' soru analiz edildi.');
       } catch(e){ toast(e.message, true); }
@@ -1001,6 +1068,7 @@ function practicePast(c, qs, title){
 Öğrenci hocanın geçmiş sınav sorularını çözerek çalışıyor. Selamlama ve övgü yazma; doğrudan konuya gir. Sade Türkçe, kısa maddeler, önemli kelimeler **kalın**. # ile başlık kullanma. Formülleri LaTeX ya da $ olmadan düz metinle yaz (ör. V = I × R).
 ${SOLVE_RULES}
 Öğrenci kendi cevabını yazdıysa en başa **Senin cevabın:** başlığıyla cevabın doğru, kısmen doğru ya da yanlış olduğunu ve nedenini tek-iki cümleyle yaz; soru puanı bağlamda verilmişse sınavda kaç puan alacağını tahmin et, verilmemişse puandan hiç bahsetme. Kağıttaki cevap verilmişse ona göre değerlendir. Sonra çözüme geç.
+Kağıttaki çözüm (kagittaki_cozum) verilmişse çözümü ona dayandır ve sonucu onunla tutarlı ver. Sorunun görüntüsü ekteyse şekildeki değerleri ve geometriyi oradan oku.
 Hocanın bu soruda neyi ölçtüğünü **Hoca ne ölçüyor?** başlığıyla en sonda tek cümleyle yaz.`;
   const render = ()=>{
     const q = qs[i];
@@ -1008,6 +1076,7 @@ Hocanın bu soruda neyi ölçtüğünü **Hoca ne ölçüyor?** başlığıyla e
     const ctx = {soru:q.text, konu:q.topic, tip:q.qtype, puan:q.points, ipucu:q.hint,
       secenekler: qOpts(q).length ? qOpts(q).map((o,k)=>`${String.fromCharCode(65+k)}) ${o}`) : undefined,
       eslestirme: qMatch(q).left.length ? qMatch(q) : undefined, kagittaki_cevap: str(q.answer).trim() || undefined,
+      kagittaki_cozum: str(q.solution).trim() || undefined, sekil: q.image ? 'Sorunun kağıttaki görüntüsü ekte.' : undefined,
       konu_bilgisi: t ? topicContext(c, t) : null};
     const opts = qOpts(q), mt = qMatch(q);
     const isMcq = opts.length >= 2, isMatch = !isMcq && mt.left.length >= 2 && mt.right.length >= 2;
@@ -1058,7 +1127,8 @@ Hocanın bu soruda neyi ölçtüğünü **Hoca ne ölçüyor?** başlığıyla e
       const prompt = `Bu sınav sorusunu çöz. Çözümün nasıl yapıldığını adım adım, her adımın nedeniyle anlat.
 Soru bilgisi: ${JSON.stringify(ctx)}${mine ? `\nÖğrencinin cevabı: ${mine}` : ''}`;
       try {
-        const full = await geminiStream([{role:'user', parts:[{text:prompt}]}], system, txt=>{ out.innerHTML = mdLite(txt); });
+        const img = q.image ? await pathToPart(q.image) : null;
+        const full = await geminiStream([{role:'user', parts:[{text:prompt}, ...(img ? [img] : [])]}], system, txt=>{ out.innerHTML = mdLite(txt); });
         if(!mine) try { localStorage.setItem(solKey(q), full); } catch {}
         show(full);
       } catch(e){ out.textContent = e.message; out.classList.add('errmsg'); }
@@ -1072,6 +1142,8 @@ Soru bilgisi: ${JSON.stringify(ctx)}${mine ? `\nÖğrencinin cevabı: ${mine}` :
         q.qtype && h('span',{class:'chip'}, q.qtype), q.points!=null && h('span',{class:'chip strong'}, q.points+' puan')),
       q.topic && h('div',{class:'chips', style:{marginBottom:'6px'}}, h('span',{class:'chip accent'}, q.topic), q.difficulty && h('span',{class:'chip'}, q.difficulty)),
       h('div',{class:blanks?'qtext blanks':'qtext'}, qBody),
+      q.image ? h('figure',{class:'qfig'}, h('img',{dataset:{path:q.image}, alt:'Sorunun kağıttaki hali', onclick:e=>lightbox(e.target.src, 'Kağıttaki hali')})) : null,
+      q.page_image ? h('div',{style:{margin:'-4px 0 10px'}}, h('button',{class:'btn small', onclick:async()=>lightbox(await signedUrl(q.page_image), 'Kağıdın tamamı')}, 'Kağıttaki sayfayı gör')) : null,
       hintBox, answerArea,
       h('div',{class:'row', style:{marginTop:'10px'}}, isMcq ? null : solveBtn, isMcq ? h('span',{class:'small muted'}, 'Bir şık seç, çözüm gelsin.') : null, hintBtn, isMcq ? h('button',{class:'btn small', onclick:()=>solve(false)}, 'Şık seçmeden çözümü göster') : null),
       out, after,
@@ -1087,6 +1159,7 @@ Soru bilgisi: ${JSON.stringify(ctx)}${mine ? `\nÖğrencinin cevabı: ${mine}` :
                   h('button',{class:'btn', onclick:()=>{ i = 0; render(); }}, 'Baştan çöz'),
                   ts.length ? h('button',{class:'btn primary', onclick:()=>startQuiz(c, ts, 5, 'Quiz: '+title.replace(/^Çıkmışlar: /,''))}, 'Benzer yeni sorularla quiz') : null)));
             }}, 'Bitir')));
+    hydrateImages(body).catch(()=>{});
     if(!isMcq && !isMatch) setTimeout(()=>(blankInputs[0] || ans).focus(), 50);
   };
   render();
@@ -1132,6 +1205,15 @@ function normQuiz(res){
     const q = pickStr(x, 'q','question','soru');
     const explanation = pickStr(x, 'explanation','aciklama','açıklama','neden');
     const topic = pickStr(x, 'topic','konu');
+    const fig = pickStr(x, 'figure','sekil','şekil');
+    if(/calc|hesap|sayisal|sayısal|numeric/.test(type)){
+      const num = parseNum(x.answer ?? x.cevap);
+      return q && isFinite(num) ? {type:'calc', q, answer:num, unit:pickStr(x,'unit','birim'), explanation, topic, fig} : null;
+    }
+    if(/open|acik|açık|klasik|kisa|kısa/.test(type)){
+      const model = pickStr(x, 'answer','cevap','model_answer');
+      return q && model ? {type:'open', q, answer:model, explanation, topic, fig} : null;
+    }
     const pairsRaw = x.pairs || x.eslesmeler || x.eşleşmeler || x.matches;
     if((Array.isArray(pairsRaw) && pairsRaw.length) || /match|eşleş|esles/.test(type)){
       const pairs = arr(pairsRaw).map(p=>Array.isArray(p) ? {left:str(p[0]).trim(), right:str(p[1]).trim()}
@@ -1153,7 +1235,7 @@ function normQuiz(res){
       if(/^[A-Fa-f]$/.test(t)) idx = t.toUpperCase().charCodeAt(0) - 65;
       else idx = options.findIndex(o=>norm(o)===norm(t.replace(/^[A-Fa-f][).:-]\s+/, '')));
     }
-    return {type:'mcq', q, options, answer:idx, explanation, topic};
+    return {type:'mcq', q, options, answer:idx, explanation, topic, fig};
   }).filter(q=>q && q.q && (q.type!=='mcq' || (q.options.length>=2 && q.answer>=0 && q.answer<q.options.length)));
 }
 const simpTxt = v=>norm(v).normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/ı/g,'i').replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim();
@@ -1235,7 +1317,23 @@ function similarQ(a, b){
 const qKey = q=>q.type==='match' ? `${q.q} ${q.pairs.map(p=>p.left+' '+p.right).join(' ')}` : q.type==='fill' ? `${q.q} ${q.answer}` : q.q;
 function loadQHist(cid){ try { return JSON.parse(localStorage.getItem('da_qhist_'+cid)) || []; } catch { return []; } }
 function saveQHist(cid, list){ try { localStorage.setItem('da_qhist_'+cid, JSON.stringify(list.slice(-250))); } catch {} }
-function quizPrompt(c, topics, n, avoid=[], counts={}){
+const QT_MAP = qt=>{ const t = norm(qt); return /çoktan|doğru|dogru/.test(t) ? 'mcq' : /boşluk|bosluk/.test(t) ? 'fill' : /eşleş|esles/.test(t) ? 'match' : /hesap|problem|sayısal|sayisal/.test(t) ? 'calc' : 'open'; };
+function styleMix(c, topics){
+  let qs = topicPastQs(c, topics.map(t=>t.name)); if(qs.length < 4) qs = courseQuestions(c.id);
+  if(!qs.length) return null;
+  const m = {}; for (const q of qs){ const k = qOpts(q).length>=2 ? 'mcq' : QT_MAP(q.qtype); m[k] = (m[k]||0)+1; }
+  return Object.fromEntries(Object.entries(m).map(([k,v])=>[k, Math.round(v/qs.length*100)]));
+}
+function figuredPast(c, topics){
+  let qs = topicPastQs(c, topics.map(t=>t.name)).filter(q=>q.image);
+  return qs.slice(0, 4).map((q,k)=>({id:'F'+(k+1), path:q.image, konu:q.topic, tip:q.qtype, soru:str(q.text).slice(0,400), cozum:str(q.solution).slice(0,300) || undefined}));
+}
+function parseNum(v){
+  if(typeof v === 'number') return v;
+  const m = str(v).replace(/\s/g,'').replace(/(\d),(\d)/g,'$1.$2').match(/-?\d+(?:\.\d+)?(?:e[-+]?\d+)?/i);
+  return m ? parseFloat(m[0]) : NaN;
+}
+function quizPrompt(c, topics, n, avoid=[], counts={}, figs=[]){
   const style = courseQuestions(c.id).slice(-12).map(q=>({tip:q.qtype, soru:str(q.text).slice(0,220)}));
   const ctx = topics.map(t=>t._exam
     ? {konu:t.name, slayt_yok:true, cikmis_sorular:topicPastQs(c, [t.name]).slice(0,10).map(q=>({tip:q.qtype, soru:str(q.text).slice(0,300), secenekler:qOpts(q).length ? qOpts(q) : undefined}))}
@@ -1250,7 +1348,11 @@ Daha önce soru sayısı (konu: kaç soru sorulduğu): ${JSON.stringify(counts)}
 ${n} soruluk bir quiz hazırla.${examOnlyTxt}${avoidTxt}
 KAPSAM: Soruları aşağıdaki konuların TAMAMINA dengeli dağıt. Çıkmışlarda hiç sorulmamış konulardan ve ayrıntılardan da mutlaka sor; sadece daha önce sorulan noktalara odaklanma.${topics.length<=n ? ' Her konudan en az bir soru olsun.' : ''}
 TARZ: "hoca_tarzi" listesi SADECE hocanın soru sorma tarzını (dil, zorluk, ayrıntı düzeyi, hesap mı yorum mu) anlaman içindir. Bu soruların içeriğini tekrar sorma.${style.length ? '' : ' (Liste boşsa standart üniversite sınavı tarzında sor.)'}
-SORU TİPLERİ karışık olsun: yaklaşık yarısı çoktan seçmeli (4 şık), dörtte biri boşluk doldurma, dörtte biri eşleştirme. Tipler arka arkaya aynı gelmesin.
+${(()=>{ const mix = styleMix(c, topics); const nm = {mcq:'çoktan seçmeli (mcq)', fill:'boşluk doldurma (fill)', match:'eşleştirme (match)', calc:'sayısal hesap problemi (calc)', open:'açık uçlu / kısa cevaplı (open)'};
+  return mix ? `SORU TİPLERİ: Hocanın çıkmışlarındaki tip dağılımına uy: ${Object.entries(mix).map(([k,v])=>`${nm[k]} %${v}`).join(', ')}. Çıkmışlarda nasıl soruluyorsa öyle sor: hesap problemi soruluyorsa yeni soru da sayılar verilmiş, hesaplanacak bir problem (calc) olsun; sayısal soruyu ASLA sözel/kavram sorusuna ya da boşluk doldurmaya çevirme. Hesap problemlerinde değerleri, birimleri ve zorluğu çıkmışlardaki gibi seç.`
+    : 'SORU TİPLERİ karışık olsun: yaklaşık yarısı çoktan seçmeli (4 şık), dörtte biri boşluk doldurma, dörtte biri eşleştirme. Tipler arka arkaya aynı gelmesin.'; })()}
+${figs.length ? `ŞEKİLLER: Aşağıdaki "sekilli_cikmislar" listesindeki soruların kağıttaki görüntüleri ekte, sırayla (F1, F2, ...). Bir yeni soru bu şekillerden birini kullanacaksa "figure":"F1" gibi yaz; öğrenciye o görüntü aynen gösterilecek. Şekli kullanan soruda şekildeki geometri, yönler ve şeklin üzerinde yazan değerler AYNEN geçerlidir, onlarla çelişen değer verme; sadece metinde verilen değerleri ya da sorulan büyüklüğü değiştirerek yeni soru üret. Şekle ihtiyaç duyan ama listedeki bir şekli kullanamayan soru üretme.
+sekilli_cikmislar: ${JSON.stringify(figs.map(({path, ...x})=>x))}` : 'Şekil, grafik ya da çizim gerektiren soru üretme; soru metni tek başına yeterli olsun.'}
 Kurallar: sade Türkçe; çoktan seçmelide yanlış şıklar mantıklı görünsün ama kesin yanlış olsun, doğru şıkkın yeri rastgele olsun; boşluk doldurmada boşluğu ____ ile göster ve cevap 1-3 kelime olsun; eşleştirmede 3-5 çift olsun ve sağ taraflar birbirine çok benzemesin; kolay, orta, zor karışık. LaTeX kullanma.
 Konular: ${JSON.stringify(ctx)}
 hoca_tarzi: ${JSON.stringify(style)}
@@ -1258,8 +1360,11 @@ SADECE şu JSON'u döndür:
 {"questions":[
  {"type":"mcq","q":"soru","options":["şık","şık","şık","şık"],"answer":0,"explanation":"çözüm yolu","topic":"konu adı"},
  {"type":"fill","q":"boşluğu ____ ile gösterilen cümle","answer":"doğru cevap","accept":["kabul edilebilir diğer yazımlar"],"explanation":"çözüm yolu","topic":"konu adı"},
- {"type":"match","q":"Kavramları tanımlarıyla eşleştir","pairs":[{"left":"kavram","right":"karşılığı"}],"explanation":"çözüm yolu","topic":"konu adı"}
+ {"type":"match","q":"Kavramları tanımlarıyla eşleştir","pairs":[{"left":"kavram","right":"karşılığı"}],"explanation":"çözüm yolu","topic":"konu adı"},
+ {"type":"calc","q":"verilen değerleriyle hesap problemi","answer":12.5,"unit":"m/s","explanation":"formül ve ara işlemlerle adım adım çözüm","topic":"konu adı","figure":"F1 ya da boş"},
+ {"type":"open","q":"kısa cevaplı / açıklama sorusu","answer":"örnek doğru cevap (1-3 cümle)","explanation":"neden böyle","topic":"konu adı"}
 ]}
+calc sorusunda "answer" tek bir sayıdır (birimi "unit" alanında); çok adımlı problemde tek bir nihai büyüklük sor. Cevabı iki kez hesaplayıp kontrol et; explanation'daki sonuç answer ile aynı olsun.
 "answer" çoktan seçmelide doğru şıkkın 0'dan başlayan sırasıdır. explanation: doğru cevaba nasıl ulaşıldığını 2-4 kısa cümleyle adım adım anlat (hesap varsa ara işlemleri göster).`;
 }
 async function startQuiz(c, topics, n, title){
@@ -1274,10 +1379,16 @@ async function startQuiz(c, topics, n, title){
     const relevant = hist.filter(x=>!x.topic || names.has(norm(x.topic))).slice(-80);
     const counts = {}; for (const t of topics) counts[t.name] = 0;
     for (const x of hist) if(x.topic && counts[x.topic]!==undefined) counts[x.topic]++;
+    const figs = figuredPast(c, topics);
+    const figParts = (await Promise.all(figs.map(f=>pathToPart(f.path))));
+    const okFigs = figs.filter((_,k)=>figParts[k]);
+    const figMap = Object.fromEntries(okFigs.map(f=>[f.id, f.path]));
     for (let attempt=0; attempt<3 && qs.length < n; attempt++){
       const avoid = [...relevant.map(x=>x.q), ...qs.map(qKey)];
-      const res = await gemini([{text:quizPrompt(c, topics, n - qs.length + (attempt ? 2 : 0), avoid, counts)}], {timeout:40000, temperature:0.9});
+      const res = await gemini([{text:quizPrompt(c, topics, n - qs.length + (attempt ? 2 : 0), avoid, counts, okFigs)}, ...figParts.filter(Boolean)],
+        {timeout: okFigs.length ? 90000 : 40000, temperature:0.9});
       for (const q of normQuiz(res)){
+        q.figPath = figMap[str(q.fig).trim().toUpperCase()] || null;
         if(qs.length >= n) break;
         const k = qKey(q);
         if(avoid.some(a=>similarQ(a, k)) || qs.some(x=>similarQ(qKey(x), k))) continue;
@@ -1288,7 +1399,7 @@ async function startQuiz(c, topics, n, title){
     saveQHist(c.id, [...hist, ...qs.map(q=>({q:qKey(q), topic:q.topic}))]);
   } catch(e){ body.replaceChildren(h('div',{class:'err'}, e.message)); return; }
   let i = 0, score = 0; const wrong = [];
-  const typeName = {mcq:'Çoktan seçmeli', fill:'Boşluk doldurma', match:'Eşleştirme'};
+  const typeName = {mcq:'Çoktan seçmeli', fill:'Boşluk doldurma', match:'Eşleştirme', calc:'Sayısal problem', open:'Açık uçlu'};
   const finish = ()=>{
     const pct = Math.round(score/qs.length*100);
     const weak = [...new Set(wrong.map(q=>q.topic).filter(Boolean))];
@@ -1307,7 +1418,7 @@ async function startQuiz(c, topics, n, title){
     const exp = h('div',{class:'exp', hidden:true}); exp.innerHTML = mdLite(str(q.explanation));
     const nextBtn = h('button',{class:'btn primary', hidden:true, onclick:()=>{ i++; show(); }}, i===qs.length-1 ? 'Sonucu gör' : 'Sonraki soru');
     const correctText = ()=> q.type==='mcq' ? 'ABCDEF'[q.answer]+') '+q.options[q.answer]
-      : q.type==='fill' ? q.answer : q.pairs.map(p=>`${p.left} → ${p.right}`).join(' | ');
+      : q.type==='fill' || q.type==='open' ? q.answer : q.type==='calc' ? `${q.answer}${q.unit?' '+q.unit:''}` : q.pairs.map(p=>`${p.left} → ${p.right}`).join(' | ');
     const helpBtn = h('button',{class:'btn', hidden:true, onclick:()=>{
       const t = topicByName(c, q.topic);
       explainMore(c, {soru_tipi:typeName[q.type], quiz_sorusu:q.q,
@@ -1336,6 +1447,49 @@ async function startQuiz(c, topics, n, title){
         done(k===q.answer);
       }}, h('span',{class:'ol'}, 'ABCDEF'[k]), h('span',{}, o)));
       area = h('div',{class:'opts'}, opts);
+    } else if(q.type==='calc'){
+      const inp = h('input',{type:'text', inputmode:'decimal', placeholder:'Sonucu yaz (ör. 12,5)', style:{flex:1, minWidth:'160px'}});
+      const fb = h('div',{class:'small', style:{marginTop:'8px'}});
+      const check = ()=>{
+        if(answered) return;
+        const u = parseNum(inp.value); if(!isFinite(u)) return toast('Önce sayısal sonucu yaz.', true);
+        userAnswer = inp.value.trim() + (q.unit ? ' '+q.unit : '');
+        const ok = Math.abs(u - q.answer) <= Math.max(Math.abs(q.answer)*0.02, 1e-9) || (q.answer!==0 && Math.abs(u-q.answer)/Math.abs(q.answer) < 0.02);
+        inp.disabled = true; checkBtn.disabled = true;
+        inp.style.borderColor = ok ? 'var(--good)' : 'var(--bad)';
+        fb.replaceChildren(ok ? h('span',{style:{color:'var(--good)', fontWeight:600}}, '✓ Doğru') : ['Doğru sonuç: ', h('strong',{}, correctText()), ' ',
+          h('button',{class:'btn small', style:{marginLeft:'6px'}, onclick:e=>{ score++; wrong.splice(wrong.indexOf(q),1); e.target.replaceWith(h('span',{class:'muted'}, '(doğru sayıldı)')); }}, 'Aslında doğru buldum')]);
+        done(ok);
+      };
+      const checkBtn = h('button',{class:'btn primary', onclick:check}, 'Kontrol et');
+      inp.addEventListener('keydown', e=>{ if(e.key==='Enter') check(); });
+      area = h('div',{style:{marginTop:'12px'}}, h('div',{class:'row', style:{alignItems:'center'}}, inp, q.unit ? h('strong',{}, q.unit) : null, checkBtn), fb);
+      setTimeout(()=>inp.focus(), 50);
+    } else if(q.type==='open'){
+      const ta = h('textarea',{rows:3, placeholder:'Cevabını yaz…', style:{width:'100%', padding:'9px 11px', border:'1px solid var(--line)', borderRadius:'10px', background:'var(--surface)', resize:'vertical'}});
+      const fb = h('div',{class:'small', style:{marginTop:'8px'}});
+      const check = async ()=>{
+        if(answered) return;
+        if(!ta.value.trim()) return toast('Önce cevabını yaz.', true);
+        userAnswer = ta.value.trim(); ta.disabled = true; checkBtn.disabled = true;
+        fb.replaceChildren(h('span',{class:'muted'}, 'Kontrol ediliyor…'));
+        let ok = null, note = '';
+        try {
+          const r = await gemini([{text:`Ders: "${c.name}". Öğrencinin cevabını değerlendir. Soru: ${q.q}\nÖrnek doğru cevap: ${q.answer}\nÖğrencinin cevabı: ${userAnswer}\nAnlam olarak doğruysa (kelimeler farklı olabilir) ok true. SADECE JSON: {"ok":true,"note":"tek kısa cümle: neyi doğru/eksik yaptı"}`}], {timeout:25000});
+          ok = r?.ok === true || r?.ok === 'true'; note = str(r?.note);
+        } catch { ok = null; }
+        if(ok === null){
+          fb.replaceChildren('Örnek cevap: ', h('strong',{}, q.answer), ' ',
+            h('button',{class:'btn small', onclick:()=>{ fb.querySelectorAll('button').forEach(b=>b.remove()); done(true); }}, 'Doğru bildim'), ' ',
+            h('button',{class:'btn small', onclick:()=>{ fb.querySelectorAll('button').forEach(b=>b.remove()); done(false); }}, 'Yanlış'));
+          return;
+        }
+        fb.replaceChildren(h('span',{style:{color: ok ? 'var(--good)' : 'var(--bad)', fontWeight:600}}, ok ? '✓ ' : '✗ '), note, h('div',{style:{marginTop:'6px'}}, 'Örnek cevap: ', h('strong',{}, q.answer)));
+        done(ok);
+      };
+      const checkBtn = h('button',{class:'btn primary', onclick:check}, 'Kontrol et');
+      area = h('div',{style:{marginTop:'12px'}}, ta, h('div',{style:{textAlign:'right', marginTop:'8px'}}, checkBtn), fb);
+      setTimeout(()=>ta.focus(), 50);
     } else if(q.type==='fill'){
       const inp = h('input',{type:'text', placeholder:'Boşluğa gelecek cevabı yaz…', style:{flex:1, minWidth:'180px'}});
       const fb = h('div',{class:'small', style:{marginTop:'8px'}});
@@ -1382,9 +1536,11 @@ async function startQuiz(c, topics, n, title){
       h('div',{class:'row small muted'}, `Soru ${i+1}/${qs.length} · ${typeName[q.type]}`, h('div',{class:'spacer'}), q.topic ? h('span',{class:'chip'}, q.topic) : null),
       h('div',{class:'qbar'}, h('div',{style:{width:(i/qs.length*100)+'%'}})),
       h('h3',{class:'qq'}, q.q),
+      q.figPath ? h('figure',{class:'qfig'}, h('img',{dataset:{path:q.figPath}, alt:'Sorunun şekli', onclick:e=>lightbox(e.target.src, '')})) : null,
       area,
       exp,
       h('div',{class:'row', style:{justifyContent:'flex-end', marginTop:'12px'}}, helpBtn, nextBtn));
+    if(q.figPath) hydrateImages(body).catch(()=>{});
   };
   show();
 }
@@ -1910,7 +2066,7 @@ function viewExams(c){
     exams.length ? exams.map(d=>{
       const qs = arr(d.data?.questions);
       const pts = qs.reduce((s,q)=>s+(Number(q.points)||0),0);
-      return h('details',{class:'card exam'},
+      return h('details',{class:'card exam', ontoggle:e=>{ if(e.target.open) hydrateImages(e.target).catch(()=>{}); }},
         h('summary',{}, h('strong',{style:{fontSize:'16px'}}, examLabel(d)),
           h('span',{class:'small muted', style:{flex:1}}, `${qs.length} soru${pts?` · ${pts} puan`:''}${d.title?` · ${d.title}`:''}`),
           qs.length ? h('button',{class:'btn small primary', onclick:e=>{e.preventDefault(); practicePast(c, qs.map(q=>({...q, _doc:d})), `Çöz: ${examLabel(d)}`);}}, 'Bu sınavı çöz') : null,
@@ -1922,6 +2078,7 @@ function viewExams(c){
           h('div',{},
             h('div',{class:'txt'}, q.text),
             qOpts(q).length ? h('ol',{class:'opts-mini'}, qOpts(q).map(o=>h('li',{}, o))) : null,
+            q.image ? h('figure',{class:'qfig small'}, h('img',{dataset:{path:q.image}, alt:'Şekil', loading:'lazy', onclick:e=>lightbox(e.target.src, '')})) : null,
             h('div',{class:'chips', style:{marginTop:'6px'}},
               q.topic && h('span',{class:'chip accent'}, q.topic),
               q.qtype && h('span',{class:'chip'}, q.qtype),
@@ -1938,7 +2095,7 @@ function rereadExam(course, d){
   if(!needKey()) return;
   const fp = filePicker('application/pdf,image/*', true, 'Bu sınavın PDF\'ini ya da sayfa fotoğraflarını tekrar seç.');
   modal('Kağıdı yeniden oku', h('div',{}, fp.el,
-    h('p',{class:'small muted'}, 'Sorular şıkları, boşlukları ve eşleştirmeleriyle birlikte yeniden okunur. Yıl ve tür aynı kalır.')),
+    h('p',{class:'small muted'}, 'Sorular şıkları, boşlukları, şekilleri ve kağıttaki çözümleriyle birlikte yeniden okunur. Yıl ve tür aynı kalır.')),
     close=>[h('button',{class:'btn primary', onclick:async()=>{
       const files = fp.files(); if(!files.length) return toast('Dosya seçmedin.', true);
       close();
@@ -1946,10 +2103,8 @@ function rereadExam(course, d){
       const er = rateGet('da_rate_exam', EXAM_RATE);
       b.setEstimate(er.base + (await countPages(files)).reduce((a,x)=>a+x, 0)*er.perPage);
       try {
-        const res = await gemini([{text:examPrompt(course, allTopicNames(course.id))}, ...await Promise.all(files.map(fileToPart))]);
-        const qs = arr(res.questions);
-        if(!qs.length) throw new Error('Kağıtta soru bulunamadı. Dosya doğru mu?');
-        const {data, error} = await sb.from('documents').update({data:{...d.data, questions:qs, files:files.map(f=>f.name)}}).eq('id', d.id).select().single();
+        const {qs, pagePaths} = await analyzeExam(course, files, d.id);
+        const {data, error} = await sb.from('documents').update({data:{...d.data, questions:qs, files:files.map(f=>f.name), pages_img:pagePaths}}).eq('id', d.id).select().single();
         if(error) throw new Error(error.message);
         Object.assign(d, data);
         try { Object.keys(localStorage).filter(k=>k.startsWith('da_sol_'+d.id)).forEach(k=>localStorage.removeItem(k)); } catch {}
