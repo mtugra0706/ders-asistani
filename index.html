@@ -314,6 +314,10 @@ function daysUntil(d){
 }
 function daysText(n){ return n===0 ? 'Bugün' : n===1 ? 'Yarın' : n+' gün'; }
 
+/* beklenmeyen hataları ekranda göster (sessizce bozulmasın) */
+window.addEventListener('error', e=>{ if(e.message && !/ResizeObserver/.test(e.message)) toast('Bir hata oldu: '+e.message, true); });
+window.addEventListener('unhandledrejection', e=>{ const m = e.reason?.message || String(e.reason||''); if(m) toast('Bir hata oldu: '+m, true); });
+
 /* tooltip */
 const tip = $('#tip');
 document.addEventListener('mouseover', e=>{
@@ -1030,6 +1034,11 @@ function fillOk(user, q){
   return [q.answer, ...q.accept].some(a=>{ const t = simpTxt(a); return t && (u===t || (t.length>4 && lev(u,t)<=1) || (t.length>9 && lev(u,t)<=2)); });
 }
 const shuffle = list=>{ const x = list.slice(); for (let i=x.length-1;i>0;i--){ const j = Math.floor(Math.random()*(i+1)); [x[i],x[j]] = [x[j],x[i]]; } return x; };
+function topicByName(c, name){ return courseTopics(c.id).find(t=>norm(t.name)===norm(name)) || null; }
+function explainMore(c, context, title, quick){
+  openAsk(c, title, context, quick, null, null, 'tutor',
+    'Neresini anlamadığını kendi cümlelerinle yaz… (ör. "neden 2\'ye bölüyoruz anlamadım")');
+}
 function cardsPrompt(c, topics){
   return `Ders: "${c.name}". Aşağıdaki konuyu/konuları öğrenciye çok hızlı öğretmek için soru-cevap kartları hazırla.
 Kurallar: ${topics.length>1 ? '12' : '8'} kart; kolaydan zora sırala (önce temel kavramlar, sonra ilişkiler, en son sınav tarzı sorular); çıkmışlarda sorulan noktaları mutlaka kapsa.
