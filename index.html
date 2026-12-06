@@ -675,6 +675,7 @@ async function examPages(files){
   }
   return pages;
 }
+const PAGE_RE = /\/p\d+\.jpg$/;
 function parseBox(r){
   let b = Array.isArray(r) ? r : (r?.box_2d ?? r?.box ?? r?.bbox ?? r?.koordinat);
   if(typeof b === 'string') b = (b.match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
@@ -685,14 +686,50 @@ async function cropRows(blob, box){
   let b = parseBox(box); if(!b) return null;
   const bmp = await createImageBitmap(blob);
   if(Math.max(b[0], b[2]) > 1000) b = b.map((v,i)=>i%2===0 ? v/bmp.height*1000 : v);
+  if(Math.max(b[1], b[3]) > 1000) b = b.map((v,i)=>i%2===1 ? v/bmp.width*1000 : v);
   if(!(b[2] > b[0])) return null;
-  const y0 = Math.max(0, b[0]-30), y1 = Math.min(1000, b[2]+30);
+  const y0 = Math.max(0, b[0]-12), y1 = Math.min(1000, b[2]+12);
+  let x0 = Math.max(0, b[1]-20), x1 = Math.min(1000, b[3]+20);
+  if(!(x1 - x0 > 150)){ x0 = 0; x1 = 1000; }
   const sy = Math.round(bmp.height*y0/1000), sh = Math.round(bmp.height*(y1-y0)/1000);
-  if(sh < 60) return null;
-  const cv = document.createElement('canvas'); cv.width = bmp.width; cv.height = sh;
+  const sx = Math.round(bmp.width*x0/1000), sw = Math.round(bmp.width*(x1-x0)/1000);
+  if(sh < 40 || sw < 80) return null;
+  const cv = document.createElement('canvas'); cv.width = sw; cv.height = sh;
   const ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0,0,cv.width,cv.height);
-  ctx.drawImage(bmp, 0, sy, bmp.width, sh, 0, 0, bmp.width, sh);
+  ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, sw, sh);
   return canvasToJpeg(cv);
+}
+async function findBoxes(pageBlob, list){
+  const part = await fileToPart(new File([pageBlob], 'sayfa.jpg', {type:'image/jpeg'}));
+  const res = await gemini([part, {text:`Bu bir sınav kağıdının tek sayfası. Aşağıdaki soruların bu sayfadaki yerini bul.
+Her soru için, soru numarasından başlayıp SADECE sorunun basılı metnini, verilerini, şıklarını ve şeklini/grafiğini kapsayan dikdörtgeni ver.
+Kesinlikle KAPSAMA: çözümler, cevaplar, el yazısı notlar, hesaplamalar, işaretlemeler, başka sorular. Çözüm sorunun hemen altındaysa dikdörtgen çözüm başlamadan bitsin.
+box_2d: [ymin, xmin, ymax, xmax], 0-1000 ölçeğinde. Soru bu sayfada yoksa o soruyu yazma.
+Sorular: ${JSON.stringify(list)}
+SADECE şu JSON'u döndür: {"boxes":[{"no":"1","box_2d":[0,0,0,0]}]}`}], {timeout:60000});
+  const m = {};
+  for (const b of pickList(res, 'boxes','sorular','questions')){ const bx = parseBox(b); if(bx) m[str(b.no).trim()] = bx; }
+  return m;
+}
+async function cropQuestions(qs, pageBlobs, base){
+  const byPage = new Map();
+  qs.forEach((q, idx)=>{ const p = q._p; if(p >= 1 && p <= pageBlobs.length){ if(!byPage.has(p)) byPage.set(p, []); byPage.get(p).push([q, idx]); } });
+  const jobs = [...byPage.entries()];
+  const worker = async ()=>{
+    while(jobs.length){
+      const [p, items] = jobs.shift();
+      let boxes = {};
+      try { boxes = await findBoxes(pageBlobs[p-1], items.map(([q])=>({no:str(q.no), basi:str(q.text).slice(0,90)}))); } catch(e){ console.warn('boxes', e); }
+      for (const [q, idx] of items){
+        const bx = boxes[str(q.no).trim()] || q._box;
+        delete q.image;
+        if(!bx) continue;
+        try { const cb = await cropRows(pageBlobs[p-1], bx); if(cb){ q.image = await uploadSlideImage(`${base}/q${idx+1}.jpg`, cb); q.box = bx; } } catch(e){ console.warn('crop', e); }
+      }
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  for (const q of qs){ delete q._p; delete q._box; }
 }
 async function analyzeExam(course, files, docId){
   const pages = await examPages(files);
@@ -712,14 +749,11 @@ async function analyzeExam(course, files, docId){
     const r = q.region || q.bolge || {};
     const p = parseInt(r?.page ?? r?.sayfa ?? q.page) || (pages.length===1 ? 1 : NaN);
     delete q.image; delete q.page_image;
-    if(p >= 1 && p <= pages.length){
-      if(pagePaths[p-1]) q.page_image = pagePaths[p-1];
-      try { const cb = await cropRows(pages[p-1], r); if(cb) q.image = await uploadSlideImage(`${base}/q${idx+1}.jpg`, cb); } catch(e){ console.warn('crop', e); }
-      if(!q.image && isFig(q) && pagePaths[p-1]) q.image = pagePaths[p-1];
-    }
-    const bx = parseBox(r); if(bx) q.box = bx;
+    if(p >= 1 && p <= pages.length){ q._p = p; if(pagePaths[p-1]) q.page_image = pagePaths[p-1]; }
+    const bx = parseBox(r); if(bx) q._box = bx;
     delete q.region; delete q.bolge;
   }));
+  await cropQuestions(qs, pages, base);
   return {res, qs, pagePaths:pagePaths.filter(Boolean)};
 }
 async function removeImages(paths){
@@ -864,7 +898,7 @@ function openExamUpload(course){
         await insertDoc({id:docId, course_id:course.id, kind:'exam', title:str(res.exam_title) || files[0].name,
           year: year.value.trim() || str(res.detected_year).trim() || null,
           exam_type: type.value || dt || null,
-          data:{questions:qs, files:files.map(f=>f.name), pages_img:pagePaths}});
+          data:{questions:qs, files:files.map(f=>f.name), pages_img:pagePaths, crop_v:2}});
         rateLearn('da_rate_exam', EXAM_RATE, pages, Date.now()-et0);
         toast(qs.length+' soru analiz edildi.');
       } catch(e){ toast(e.message, true); }
@@ -1084,7 +1118,7 @@ Hocanın bu soruda neyi ölçtüğünü **Hoca ne ölçüyor?** başlığıyla e
     const ctx = {soru:q.text, konu:q.topic, tip:q.qtype, puan:q.points, ipucu:q.hint,
       secenekler: qOpts(q).length ? qOpts(q).map((o,k)=>`${String.fromCharCode(65+k)}) ${o}`) : undefined,
       eslestirme: qMatch(q).left.length ? qMatch(q) : undefined, kagittaki_cevap: str(q.answer).trim() || undefined,
-      kagittaki_cozum: str(q.solution).trim() || undefined, sekil: q.image ? 'Sorunun kağıttaki görüntüsü ekte.' : undefined,
+      kagittaki_cozum: str(q.solution).trim() || undefined, sekil: q.image && !PAGE_RE.test(q.image) ? 'Sorunun kağıttaki görüntüsü ekte.' : undefined,
       konu_bilgisi: t ? topicContext(c, t) : null};
     const opts = qOpts(q), mt = qMatch(q);
     const isMcq = opts.length >= 2, isMatch = !isMcq && mt.left.length >= 2 && mt.right.length >= 2;
@@ -1135,7 +1169,7 @@ Hocanın bu soruda neyi ölçtüğünü **Hoca ne ölçüyor?** başlığıyla e
       const prompt = `Bu sınav sorusunu çöz. Çözümün nasıl yapıldığını adım adım, her adımın nedeniyle anlat.
 Soru bilgisi: ${JSON.stringify(ctx)}${mine ? `\nÖğrencinin cevabı: ${mine}` : ''}`;
       try {
-        const img = q.image ? await pathToPart(q.image) : null;
+        const img = q.image && !PAGE_RE.test(q.image) ? await pathToPart(q.image) : null;
         const full = await geminiStream([{role:'user', parts:[{text:prompt}, ...(img ? [img] : [])]}], system, txt=>{ out.innerHTML = mdLite(txt); });
         if(!mine) try { localStorage.setItem(solKey(q), full); } catch {}
         show(full);
@@ -1150,8 +1184,7 @@ Soru bilgisi: ${JSON.stringify(ctx)}${mine ? `\nÖğrencinin cevabı: ${mine}` :
         q.qtype && h('span',{class:'chip'}, q.qtype), q.points!=null && h('span',{class:'chip strong'}, q.points+' puan')),
       q.topic && h('div',{class:'chips', style:{marginBottom:'6px'}}, h('span',{class:'chip accent'}, q.topic), q.difficulty && h('span',{class:'chip'}, q.difficulty)),
       h('div',{class:blanks?'qtext blanks':'qtext'}, qBody),
-      q.image ? h('figure',{class:'qfig'}, h('img',{dataset:{path:q.image}, alt:'Sorunun kağıttaki hali', onclick:e=>lightbox(e.target.src, 'Kağıttaki hali')})) : null,
-      q.page_image ? h('div',{style:{margin:'-4px 0 10px'}}, h('button',{class:'btn small', onclick:async()=>lightbox(await signedUrl(q.page_image), 'Kağıdın tamamı')}, 'Kağıttaki sayfayı gör')) : null,
+      q.image && !PAGE_RE.test(q.image) ? h('figure',{class:'qfig'}, h('img',{dataset:{path:q.image}, alt:'Sorunun kağıttaki hali', onclick:e=>lightbox(e.target.src, 'Kağıttaki hali')})) : null,
       hintBox, answerArea,
       h('div',{class:'row', style:{marginTop:'10px'}}, isMcq ? null : solveBtn, isMcq ? h('span',{class:'small muted'}, 'Bir şık seç, çözüm gelsin.') : null, hintBtn, isMcq ? h('button',{class:'btn small', onclick:()=>solve(false)}, 'Şık seçmeden çözümü göster') : null),
       out, after,
@@ -1335,8 +1368,9 @@ function styleMix(c, topics){
 }
 const isFig = q=>q.has_figure === true || q.has_figure === 'true';
 function figuredPast(c, topics){
-  let qs = topicPastQs(c, topics.map(t=>t.name)).filter(q=>q.image && isFig(q));
-  if(!qs.length) qs = courseQuestions(c.id).filter(q=>q.image && isFig(q));
+  const ok = q=>q.image && !PAGE_RE.test(q.image) && isFig(q);
+  let qs = topicPastQs(c, topics.map(t=>t.name)).filter(ok);
+  if(!qs.length) qs = courseQuestions(c.id).filter(ok);
   return shuffle(qs).slice(0, 6).map((q,k)=>({id:'F'+(k+1), path:q.image, konu:q.topic, tip:q.qtype, soru:str(q.text).slice(0,400), cozum:str(q.solution).slice(0,300) || undefined}));
 }
 function parseNum(v){
@@ -2072,6 +2106,7 @@ function viewTopics(c){
 
 function viewExams(c){
   const exams = sortedExams(c.id).reverse();
+  for (const d of exams) if(needsRepair(d)) repairExamImages(d);
   return h('div',{class:'grid'},
     h('div',{class:'row'}, h('button',{class:'btn primary', onclick:()=>openExamUpload(c)}, '+ Çıkmış yükle'),
       exams.length && courseDocs(c.id,'slide').length ? h('button',{class:'btn', onclick:()=>runRemap(c)}, 'Konuları yeniden eşle') : null,
@@ -2091,7 +2126,7 @@ function viewExams(c){
           h('div',{},
             h('div',{class:'txt'}, q.text),
             qOpts(q).length ? h('ol',{class:'opts-mini'}, qOpts(q).map(o=>h('li',{}, o))) : null,
-            q.image ? h('figure',{class:'qfig small'}, h('img',{dataset:{path:q.image}, alt:'Şekil', loading:'lazy', onclick:e=>lightbox(e.target.src, '')})) : null,
+            q.image && !PAGE_RE.test(q.image) ? h('figure',{class:'qfig small'}, h('img',{dataset:{path:q.image}, alt:'Şekil', loading:'lazy', onclick:e=>lightbox(e.target.src, '')})) : null,
             h('div',{class:'chips', style:{marginTop:'6px'}},
               q.topic && h('span',{class:'chip accent'}, q.topic),
               q.qtype && h('span',{class:'chip'}, q.qtype),
@@ -2104,6 +2139,29 @@ function viewExams(c){
       h('p',{class:'muted'},'PDF ya da telefonla çektiğin sayfa fotoğraflarını yükleyebilirsin. El yazısı da okunur.')));
 }
 
+const repairing = new Set();
+function needsRepair(d){ const qs = arr(d.data?.questions); return d.data?.crop_v !== 2 && arr(d.data?.pages_img).length && qs.some(q=>q.page_image && (!q.image || PAGE_RE.test(q.image))); }
+async function repairExamImages(d){
+  if(repairing.has(d.id) || !needsRepair(d)) return;
+  repairing.add(d.id);
+  try {
+    const qs = arr(d.data.questions).map(q=>({...q}));
+    const pagesIdx = arr(d.data.pages_img).map(p=>parseInt((p.match(/\/p(\d+)\.jpg$/)||[])[1]));
+    const blobs = [];
+    for (const p of d.data.pages_img){ const u = await signedUrl(p); blobs.push(u ? await (await fetch(u)).blob() : null); }
+    const maxP = Math.max(...pagesIdx.filter(Boolean));
+    const byNum = Array(maxP).fill(null); pagesIdx.forEach((n,k)=>{ if(n) byNum[n-1] = blobs[k]; });
+    for (const q of qs){ const n = parseInt((str(q.page_image).match(/\/p(\d+)\.jpg$/)||[])[1]); if(n && byNum[n-1]) q._p = n; if(q.box) q._box = q.box; }
+    const base = str(d.data.pages_img[0]).replace(/\/p\d+\.jpg$/, '');
+    await cropQuestions(qs, byNum, base);
+    const {data, error} = await sb.from('documents').update({data:{...d.data, questions:qs, crop_v:2}}).eq('id', d.id).select().single();
+    if(error) throw new Error(error.message);
+    Object.assign(d, data);
+    toast('Soru görselleri kağıttan yeniden kesildi.');
+    render();
+  } catch(e){ console.warn('repair', e); }
+  repairing.delete(d.id);
+}
 function rereadExam(course, d){
   if(!needKey()) return;
   const fp = filePicker('application/pdf,image/*', true, 'Bu sınavın PDF\'ini ya da sayfa fotoğraflarını tekrar seç.');
@@ -2117,7 +2175,7 @@ function rereadExam(course, d){
       b.setEstimate(er.base + (await countPages(files)).reduce((a,x)=>a+x, 0)*er.perPage);
       try {
         const {qs, pagePaths} = await analyzeExam(course, files, d.id);
-        const {data, error} = await sb.from('documents').update({data:{...d.data, questions:qs, files:files.map(f=>f.name), pages_img:pagePaths}}).eq('id', d.id).select().single();
+        const {data, error} = await sb.from('documents').update({data:{...d.data, questions:qs, files:files.map(f=>f.name), pages_img:pagePaths, crop_v:2}}).eq('id', d.id).select().single();
         if(error) throw new Error(error.message);
         Object.assign(d, data);
         try { Object.keys(localStorage).filter(k=>k.startsWith('da_sol_'+d.id)).forEach(k=>localStorage.removeItem(k)); } catch {}
