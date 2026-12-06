@@ -697,7 +697,7 @@ async function cropRows(blob, box){
   const cv = document.createElement('canvas'); cv.width = sw; cv.height = sh;
   const ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0,0,cv.width,cv.height);
   ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, sw, sh);
-  const cut = trimBottom(ctx, sw, sh);
+  const cut = trimBottom(ctx, sw, sh, Math.round(bmp.height*(Math.min(1000, b[2]) - y0)/1000));
   if(cut < sh){
     const c2 = document.createElement('canvas'); c2.width = sw; c2.height = cut;
     c2.getContext('2d').drawImage(cv, 0, 0, sw, cut, 0, 0, sw, cut);
@@ -705,18 +705,15 @@ async function cropRows(blob, box){
   }
   return canvasToJpeg(cv);
 }
-function trimBottom(ctx, w, h){
-  // Alt kenarda başka yazının (çözüm vb.) başlangıcı kalmışsa, üstündeki boş satır aralığından kes
+function trimBottom(ctx, w, h, boxEnd){
+  // Sorunun kutusu bittiği yerden aşağı, yazı devam ettiği sürece (harf kuyrukları) in; ilk boş satırda kes.
+  // Böylece altta başlayan çözüm/el yazısı görüntüye girmez, sorunun kendisi kesilmez.
   try {
     const d = ctx.getImageData(0, 0, w, h).data;
     const ink = y=>{ let n = 0; for (let x=0; x<w; x+=2){ const i = (y*w + x)*4; if(d[i] + d[i+1] + d[i+2] < 450) n++; } return n > Math.max(1, w/2*0.004); };
-    let y = h-1;
-    if(!ink(y) && !ink(y-1) && !ink(y-2)) return h;
-    const limit = Math.max(0, h - Math.round(h*0.18));
-    let run = 0;
-    for (; y > limit; y--){
-      if(ink(y)) run = 0; else if(++run >= 6) return Math.min(h, y + 4);
-    }
+    let y = Math.max(0, Math.min(h-1, boxEnd));
+    while(y < h && ink(y)) y++;
+    return Math.min(h, y + 3);
   } catch {}
   return h;
 }
@@ -919,7 +916,7 @@ function openExamUpload(course){
         await insertDoc({id:docId, course_id:course.id, kind:'exam', title:str(res.exam_title) || files[0].name,
           year: year.value.trim() || str(res.detected_year).trim() || null,
           exam_type: type.value || dt || null,
-          data:{questions:qs, files:files.map(f=>f.name), pages_img:pagePaths, crop_v:4}});
+          data:{questions:qs, files:files.map(f=>f.name), pages_img:pagePaths, crop_v:5}});
         rateLearn('da_rate_exam', EXAM_RATE, pages, Date.now()-et0);
         toast(qs.length+' soru analiz edildi.');
       } catch(e){ toast(e.message, true); }
@@ -2161,7 +2158,7 @@ function viewExams(c){
 }
 
 const repairing = new Set();
-function needsRepair(d){ const qs = arr(d.data?.questions); return d.data?.crop_v !== 4 && arr(d.data?.pages_img).length && qs.some(q=>q.page_image); }
+function needsRepair(d){ const qs = arr(d.data?.questions); return d.data?.crop_v !== 5 && arr(d.data?.pages_img).length && qs.some(q=>q.page_image); }
 async function repairExamImages(d){
   if(repairing.has(d.id) || !needsRepair(d)) return;
   repairing.add(d.id);
@@ -2175,7 +2172,7 @@ async function repairExamImages(d){
     for (const q of qs){ const n = parseInt((str(q.page_image).match(/\/p(\d+)\.jpg$/)||[])[1]); if(n && byNum[n-1]) q._p = n; if(q.box) q._box = q.box; }
     const base = str(d.data.pages_img[0]).replace(/\/p\d+\.jpg$/, '');
     await cropQuestions(qs, byNum, base);
-    const {data, error} = await sb.from('documents').update({data:{...d.data, questions:qs, crop_v:4}}).eq('id', d.id).select().single();
+    const {data, error} = await sb.from('documents').update({data:{...d.data, questions:qs, crop_v:5}}).eq('id', d.id).select().single();
     if(error) throw new Error(error.message);
     Object.assign(d, data);
     toast('Soru görselleri kağıttan yeniden kesildi.');
@@ -2196,7 +2193,7 @@ function rereadExam(course, d){
       b.setEstimate(er.base + (await countPages(files)).reduce((a,x)=>a+x, 0)*er.perPage);
       try {
         const {qs, pagePaths} = await analyzeExam(course, files, d.id);
-        const {data, error} = await sb.from('documents').update({data:{...d.data, questions:qs, files:files.map(f=>f.name), pages_img:pagePaths, crop_v:4}}).eq('id', d.id).select().single();
+        const {data, error} = await sb.from('documents').update({data:{...d.data, questions:qs, files:files.map(f=>f.name), pages_img:pagePaths, crop_v:5}}).eq('id', d.id).select().single();
         if(error) throw new Error(error.message);
         Object.assign(d, data);
         try { Object.keys(localStorage).filter(k=>k.startsWith('da_sol_'+d.id)).forEach(k=>localStorage.removeItem(k)); } catch {}
