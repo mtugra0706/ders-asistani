@@ -805,14 +805,32 @@ function lightbox(src, caption){
 
 /* ---------- akışlar ---------- */
 function filePicker(accept, multiple, label){
+  // Birden fazla seçimde dosyalar birikir: tekrar "Dosya seç"e basınca ya da sürükleyince/yapıştırınca eklenir.
+  let list = [];
   const input = h('input',{type:'file', accept, multiple, hidden:true});
   const info = h('div',{class:'small muted'}, label);
-  const box = h('div',{class:'drop', onclick:()=>input.click()}, h('strong',{},'Dosya seç'), info);
-  const upd = files=>{ info.textContent = files.length ? [...files].map(f=>f.name).join(', ') : label; box.classList.toggle('has', !!files.length); };
-  input.addEventListener('change', ()=>upd(input.files));
+  const clear = h('button',{class:'btn small', hidden:true, onclick:e=>{ e.stopPropagation(); list = []; upd(); }}, 'Temizle');
+  const box = h('div',{class:'drop', onclick:()=>input.click()}, h('strong',{}, multiple ? 'Dosya seç / ekle' : 'Dosya seç'), info, clear);
+  const upd = ()=>{
+    info.textContent = list.length ? `${list.length} dosya: ${list.map(f=>f.name).join(', ')}${multiple ? ' — eklemek için tekrar tıkla ya da Ctrl+V ile yapıştır' : ''}` : label;
+    box.classList.toggle('has', !!list.length); clear.hidden = !list.length;
+  };
+  const add = files=>{
+    const fs = [...files]; if(!fs.length) return;
+    if(!multiple){ list = [fs[0]]; return upd(); }
+    for (const f of fs) if(!list.some(x=>x.name===f.name && x.size===f.size && x.lastModified===f.lastModified)) list.push(f);
+    upd();
+  };
+  input.addEventListener('change', ()=>{ add(input.files); input.value = ''; });
   box.addEventListener('dragover', e=>{e.preventDefault();});
-  box.addEventListener('drop', e=>{ e.preventDefault(); input.files = e.dataTransfer.files; upd(input.files); });
-  return {el:h('div',{}, box, input), files:()=>[...input.files]};
+  box.addEventListener('drop', e=>{ e.preventDefault(); add(e.dataTransfer.files); });
+  const onPaste = e=>{
+    if(!box.isConnected){ window.removeEventListener('paste', onPaste); return; }
+    const fs = [...(e.clipboardData?.files || [])].filter(f=>/^image\//.test(f.type));
+    if(fs.length){ e.preventDefault(); add(fs.map((f,k)=>new File([f], f.name && f.name!=='image.png' ? f.name : `yapistirilan_${Date.now()}_${k}.png`, {type:f.type}))); }
+  };
+  if(/image/.test(accept)) window.addEventListener('paste', onPaste);
+  return {el:h('div',{}, box, input), files:()=>[...list]};
 }
 function needKey(){
   if(S.settings.gemini_key) return true;
@@ -1207,7 +1225,7 @@ Soru bilgisi: ${JSON.stringify(ctx)}${mine ? `\nÖğrencinin cevabı: ${mine}` :
       h('div',{class:blanks?'qtext blanks':'qtext'}, qBody),
       q.image && !PAGE_RE.test(q.image) ? h('figure',{class:'qfig'}, h('img',{dataset:{path:q.image}, alt:'Sorunun kağıttaki hali', onclick:e=>lightbox(e.target.src, 'Kağıttaki hali')})) : null,
       hintBox, answerArea,
-      h('div',{class:'row', style:{marginTop:'10px'}}, isMcq ? null : solveBtn, isMcq ? h('span',{class:'small muted'}, 'Bir şık seç, çözüm gelsin.') : null, hintBtn, isMcq ? h('button',{class:'btn small', onclick:()=>solve(false)}, 'Şık seçmeden çözümü göster') : null),
+      h('div',{class:'row', style:{marginTop:'10px'}}, h('button',{class:'btn small', onclick:()=>similarFromPast(c, q)}, 'Bu sorunun benzerini sor'), isMcq ? null : solveBtn, isMcq ? h('span',{class:'small muted'}, 'Bir şık seç, çözüm gelsin.') : null, hintBtn, isMcq ? h('button',{class:'btn small', onclick:()=>solve(false)}, 'Şık seçmeden çözümü göster') : null),
       out, after,
       h('div',{class:'row', style:{marginTop:'16px', borderTop:'1px solid var(--line)', paddingTop:'12px'}},
         h('button',{class:'btn', disabled:i===0, onclick:()=>{ i--; render(); }}, '← Önceki'),
@@ -1433,13 +1451,91 @@ SADECE şu JSON'u döndür:
 calc sorusunda "answer" tek bir sayıdır (birimi "unit" alanında); çok adımlı problemde tek bir nihai büyüklük sor. Cevabı iki kez hesaplayıp kontrol et; explanation'daki sonuç answer ile aynı olsun.
 "answer" çoktan seçmelide doğru şıkkın 0'dan başlayan sırasıdır. explanation: doğru cevaba nasıl ulaşıldığını 2-4 kısa cümleyle adım adım anlat (hesap varsa ara işlemleri göster).`;
 }
-async function startQuiz(c, topics, n, title){
+async function similarQuiz(c, figs, n, title, extraTexts=[]){
+  // figs: [{src, part, text?}] — kullanıcının yüklediği / çıkmıştaki şekilli sorular
+  const made = [];
+  const make = async ()=>{
+    const list = figs.map((f,k)=>({id:'F'+(k+1), soru_metni:f.text || undefined}));
+    const prompt = `Sen "${c.name}" dersinin hocası gibi sınav sorusu hazırlıyorsun${c.instructor?` (Hoca: ${c.instructor})`:''}.
+Ekteki görseller öğrencinin yüklediği çıkmış sorular (sırayla F1, F2, ...). ${JSON.stringify(list)}${extraTexts.length ? `\nEk bilgi: ${JSON.stringify(extraTexts)}` : ''}
+Önce her sorunun hangi kavramı/ilkeyi ölçtüğünü ve çözüm mantığını kendin belirle. Sonra aynı kavramı ölçen ${n} YENİ soru yaz (yüklenen sorulara dengeli dağıt).
+EN ÖNEMLİ KURAL: Sadece sayıları değiştirmek YASAK. Her yeni soruda soru MANTIĞINI değiştir; şu yollardan birini kullan:
+- ters problem (sonuç verilir, başlangıç değeri/bilinmeyen istenir),
+- farklı bir bilinmeyen sor (ivme yerine gerilme, hız yerine yol, kuvvet yerine iş vb.),
+- koşul ekle ya da kaldır (sürtünme, ek kütle, yay, eğim, ilk hız, başka bir kuvvet),
+- aynı durumu farklı bir ilkeyle çözülecek hale getir (dinamik yerine enerji/momentum vb.),
+- iki adımı birleştiren ya da sınır/özel durum soran soru,
+- yorum/karşılaştırma sorusu (bir değer artarsa sonuç nasıl değişir).
+Zorluk ve dil hocanınki gibi olsun. Sorular birbirinin tekrarı olmasın.${made.length ? `\nDaha önce üretilenleri tekrar etme: ${JSON.stringify(made.map(x=>x.slice(0,140)))}` : ''}
+ŞEKİL: Yeni soru yüklenen şekillerden birine dayanıyorsa "figure":"F1" gibi yaz; öğrenciye o görsel aynen gösterilecek. Şekildeki geometri ve şeklin üzerinde yazan değerler AYNEN geçerlidir; onlarla çelişme. Değiştirdiğin her şeyi soru metninde açıkça yaz (ör. "Şekildeki sistemde zemin sürtünmeli olsaydı (μ=0,2) ..."). Mevcut şekille anlatılamayacak, yeni çizim gerektiren soru üretme; şekil gerekmiyorsa durumu metinde tam tarif et.
+TİP: Yüklenen soru hesap problemiyse yeni soru da sayısal (calc) olsun; şıklıysa mcq. Sayısal soruyu sözel soruya çevirme.
+explanation alanının EN BAŞINA "Mantık değişikliği: (orijinal sorudan farkı, tek cümle)." yaz, sonra çözümü formül ve ara işlemlerle adım adım anlat. calc sorusunda answer tek bir sayıdır, birimi unit alanında; cevabı iki kez hesaplayıp kontrol et.
+SADECE JSON döndür: {"questions":[
+ {"type":"calc","q":"soru metni","answer":12.5,"unit":"m/s","explanation":"Mantık değişikliği: ... Çözüm: ...","topic":"kavram","figure":"F1"},
+ {"type":"mcq","q":"soru metni","options":["A","B","C","D"],"answer":0,"explanation":"Mantık değişikliği: ... Çözüm: ...","topic":"kavram","figure":""}
+]} LaTeX kullanma.`;
+    const res = await gemini([{text:prompt}, ...figs.map(f=>f.part)], {timeout:90000, temperature:0.9});
+    const qs = normQuiz(res).filter(q=>!made.some(m=>similarQ(m, q.q))).slice(0, n);
+    for (const q of qs){
+      const k = parseInt(str(q.fig).replace(/\D/g,'')) - 1;
+      q.figSrc = figs[k]?.src || null;
+      made.push(q.q);
+    }
+    if(!qs.length) throw new Error('Benzer soru üretilemedi, tekrar dene.');
+    return qs;
+  };
+  startQuiz(c, [], n, title, {make});
+}
+function openSimilar(c){
   if(!needKey()) return;
-  if(!topics.length) return toast('Quiz için önce slayt ya da çıkmış yükle.', true);
+  const fp = filePicker('image/*,application/pdf', true, 'Şekilli çıkmış soruların fotoğrafını ya da PDF\'ini seç (birden fazla seçebilirsin, en fazla 10 sayfa).');
+  const count = h('select',{style:{width:'auto'}}, [3,5,8].map(v=>h('option',{value:v, selected:v===5}, v+' soru')));
+  modal('Benzer soru üret', h('div',{}, fp.el,
+    h('div',{class:'row', style:{alignItems:'center', marginTop:'8px'}}, h('span',{class:'small muted'}, 'Kaç soru:'), count),
+    h('p',{class:'small muted'}, 'Yüklediğin soruların sadece sayıları değil, mantığı değiştirilerek (ters problem, farklı bilinmeyen, ek koşul, farklı ilke) yeni sorular üretilir. Şekil, yüklediğin görselden aynen kullanılır.')),
+    close=>[h('button',{class:'btn primary', onclick:async()=>{
+      const files = fp.files(); if(!files.length) return toast('Dosya seçmedin.', true);
+      close();
+      const b = busy('Görseller hazırlanıyor…');
+      try {
+        const pages = (await examPages(files)).slice(0, 10);
+        const figs = await Promise.all(pages.map(async (blob,k)=>({src:URL.createObjectURL(blob), part:await fileToPart(new File([blob], `soru${k+1}.jpg`, {type:'image/jpeg'}))})));
+        b.done();
+        similarQuiz(c, figs, parseInt(count.value)||5, 'Benzer sorular');
+      } catch(e){ b.done(); toast(e.message, true); }
+    }}, 'Üret')]);
+}
+async function similarFromPast(c, q){
+  if(!needKey()) return;
+  const figs = [];
+  if(q.image && !PAGE_RE.test(q.image)){
+    const part = await pathToPart(q.image); const src = await signedUrl(q.image);
+    if(part) figs.push({src, part, text:str(q.text)});
+  }
+  if(!figs.length){
+    // Görseli yoksa metinden üret
+    const made = [];
+    return startQuiz(c, [], 3, 'Benzer sorular', {make: async ()=>{
+      const res = await gemini([{text:`Ders: "${c.name}". Şu çıkmış sorunun mantığını değiştirerek (sadece sayıları değiştirmek YASAK: ters problem, farklı bilinmeyen, ek koşul, farklı ilke) aynı kavramı ölçen 3 yeni soru yaz: ${JSON.stringify({soru:q.text, tip:q.qtype, cozum:q.solution||undefined})}
+Hesap sorusuysa yeni sorular da sayısal (calc) olsun. explanation'ın başına "Mantık değişikliği: ..." yaz, sonra adım adım çözüm.${made.length ? ` Tekrar etme: ${JSON.stringify(made)}` : ''}
+SADECE JSON: {"questions":[{"type":"calc","q":"","answer":0,"unit":"","explanation":"","topic":""},{"type":"mcq","q":"","options":["","","",""],"answer":0,"explanation":"","topic":""}]} LaTeX kullanma.`}], {timeout:40000, temperature:0.9});
+      const qs = normQuiz(res).filter(x=>!made.some(m=>similarQ(m, x.q)));
+      qs.forEach(x=>made.push(x.q.slice(0,140)));
+      if(!qs.length) throw new Error('Benzer soru üretilemedi, tekrar dene.');
+      return qs;
+    }});
+  }
+  similarQuiz(c, figs, 3, 'Benzer sorular', [q.solution ? 'Orijinal sorunun kağıttaki çözümü: '+str(q.solution).slice(0,400) : ''].filter(Boolean));
+}
+async function startQuiz(c, topics, n, title, opts={}){
+  if(!needKey()) return;
+  if(!opts.make && !topics.length) return toast('Quiz için önce slayt ya da çıkmış yükle.', true);
   const body = h('div',{}, h('div',{class:'center-small muted'}, h('div',{class:'spin'}), 'Sorular hazırlanıyor…'));
   const close = sheet(title, body);
   let qs = [];
-  try {
+  if(opts.make){
+    try { qs = await opts.make(); } catch(e){ body.replaceChildren(h('div',{class:'err'}, e.message)); return; }
+  } else try {
     const hist = loadQHist(c.id);
     const names = new Set(topics.map(t=>norm(t.name)));
     const relevant = hist.filter(x=>!x.topic || names.has(norm(x.topic))).slice(-80);
@@ -1478,7 +1574,7 @@ async function startQuiz(c, topics, n, title){
         h('div',{class:'chips', style:{justifyContent:'center', marginTop:'6px'}}, weak.map(w=>h('span',{class:'chip accent'}, w)))) : null,
       h('div',{class:'row', style:{justifyContent:'center', marginTop:'18px'}},
         h('button',{class:'btn', onclick:close}, 'Kapat'),
-        h('button',{class:'btn primary', onclick:()=>{ close(); startQuiz(c, topics, n, title); }}, 'Yeni quiz'))));
+        h('button',{class:'btn primary', onclick:()=>{ close(); startQuiz(c, topics, n, title, opts); }}, opts.make ? 'Yeni benzer sorular' : 'Yeni quiz'))));
   };
   const show = ()=>{
     if(i >= qs.length) return finish();
@@ -1604,7 +1700,8 @@ async function startQuiz(c, topics, n, title){
       h('div',{class:'row small muted'}, `Soru ${i+1}/${qs.length} · ${typeName[q.type]}`, h('div',{class:'spacer'}), q.topic ? h('span',{class:'chip'}, q.topic) : null),
       h('div',{class:'qbar'}, h('div',{style:{width:(i/qs.length*100)+'%'}})),
       h('h3',{class:'qq'}, q.q),
-      q.figPath ? h('figure',{class:'qfig'}, h('img',{dataset:{path:q.figPath}, alt:'Sorunun şekli', onclick:e=>lightbox(e.target.src, '')})) : null,
+      q.figSrc ? h('figure',{class:'qfig'}, h('img',{src:q.figSrc, alt:'Sorunun şekli', onclick:e=>lightbox(e.target.src, '')}))
+        : q.figPath ? h('figure',{class:'qfig'}, h('img',{dataset:{path:q.figPath}, alt:'Sorunun şekli', onclick:e=>lightbox(e.target.src, '')})) : null,
       area,
       exp,
       h('div',{class:'row', style:{justifyContent:'flex-end', marginTop:'12px'}}, helpBtn, nextBtn));
@@ -1919,6 +2016,7 @@ function viewCourse(c, tab){
         h('h1',{}, h('span',{style:{display:'inline-block',width:'12px',height:'12px',borderRadius:'4px',background:c.color||PALETTE[0],marginRight:'10px',verticalAlign:'middle'}}), c.name),
         h('div',{class:'muted small'}, [c.instructor, c.term].filter(Boolean).join(' · '))),
       h('button',{class:'btn', onclick:()=>openTimer(c.id)}, 'Çalışmaya başla'),
+      h('button',{class:'btn', onclick:()=>openSimilar(c)}, 'Benzer soru üret (foto)'),
       h('button',{class:'btn primary', onclick:()=>openSolver(c)}, 'Soru çöz (foto / yazı)'),
       nx && h('div',{class:'card', style:{padding:'8px 14px'}}, h('div',{class:'small muted'}, nx.name||'Sınav'), h('div',{style:{fontWeight:700,fontSize:'18px'}}, daysText(nx.n)))),
     h('div',{class:'tabs'}, tabs.map(([k,l])=>h('button',{class:'tab'+(k===tab?' on':''), onclick:()=>location.hash=`#/c/${c.id}/${k}`}, l))),
