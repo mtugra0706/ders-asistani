@@ -714,10 +714,8 @@ async function analyzeExam(course, files, docId){
     delete q.image; delete q.page_image;
     if(p >= 1 && p <= pages.length){
       if(pagePaths[p-1]) q.page_image = pagePaths[p-1];
-      if(q.has_figure === true || q.has_figure === 'true'){
-        try { const cb = await cropRows(pages[p-1], r); if(cb) q.image = await uploadSlideImage(`${base}/q${idx+1}.jpg`, cb); } catch(e){ console.warn('crop', e); }
-        if(!q.image && pagePaths[p-1]) q.image = pagePaths[p-1];
-      }
+      try { const cb = await cropRows(pages[p-1], r); if(cb) q.image = await uploadSlideImage(`${base}/q${idx+1}.jpg`, cb); } catch(e){ console.warn('crop', e); }
+      if(!q.image && isFig(q) && pagePaths[p-1]) q.image = pagePaths[p-1];
     }
     const bx = parseBox(r); if(bx) q.box = bx;
     delete q.region; delete q.bolge;
@@ -1335,9 +1333,11 @@ function styleMix(c, topics){
   const m = {}; for (const q of qs){ const k = qOpts(q).length>=2 ? 'mcq' : QT_MAP(q.qtype); m[k] = (m[k]||0)+1; }
   return Object.fromEntries(Object.entries(m).map(([k,v])=>[k, Math.round(v/qs.length*100)]));
 }
+const isFig = q=>q.has_figure === true || q.has_figure === 'true';
 function figuredPast(c, topics){
-  let qs = topicPastQs(c, topics.map(t=>t.name)).filter(q=>q.image);
-  return qs.slice(0, 4).map((q,k)=>({id:'F'+(k+1), path:q.image, konu:q.topic, tip:q.qtype, soru:str(q.text).slice(0,400), cozum:str(q.solution).slice(0,300) || undefined}));
+  let qs = topicPastQs(c, topics.map(t=>t.name)).filter(q=>q.image && isFig(q));
+  if(!qs.length) qs = courseQuestions(c.id).filter(q=>q.image && isFig(q));
+  return shuffle(qs).slice(0, 6).map((q,k)=>({id:'F'+(k+1), path:q.image, konu:q.topic, tip:q.qtype, soru:str(q.text).slice(0,400), cozum:str(q.solution).slice(0,300) || undefined}));
 }
 function parseNum(v){
   if(typeof v === 'number') return v;
@@ -1362,7 +1362,7 @@ TARZ: "hoca_tarzi" listesi SADECE hocanın soru sorma tarzını (dil, zorluk, ay
 ${(()=>{ const mix = styleMix(c, topics); const nm = {mcq:'çoktan seçmeli (mcq)', fill:'boşluk doldurma (fill)', match:'eşleştirme (match)', calc:'sayısal hesap problemi (calc)', open:'açık uçlu / kısa cevaplı (open)'};
   return mix ? `SORU TİPLERİ: Hocanın çıkmışlarındaki tip dağılımına uy: ${Object.entries(mix).map(([k,v])=>`${nm[k]} %${v}`).join(', ')}. Çıkmışlarda nasıl soruluyorsa öyle sor: hesap problemi soruluyorsa yeni soru da sayılar verilmiş, hesaplanacak bir problem (calc) olsun; sayısal soruyu ASLA sözel/kavram sorusuna ya da boşluk doldurmaya çevirme. Hesap problemlerinde değerleri, birimleri ve zorluğu çıkmışlardaki gibi seç.`
     : 'SORU TİPLERİ karışık olsun: yaklaşık yarısı çoktan seçmeli (4 şık), dörtte biri boşluk doldurma, dörtte biri eşleştirme. Tipler arka arkaya aynı gelmesin.'; })()}
-${figs.length ? `ŞEKİLLER: Aşağıdaki "sekilli_cikmislar" listesindeki soruların kağıttaki görüntüleri ekte, sırayla (F1, F2, ...). Bir yeni soru bu şekillerden birini kullanacaksa "figure":"F1" gibi yaz; öğrenciye o görüntü aynen gösterilecek. Şekli kullanan soruda şekildeki geometri, yönler ve şeklin üzerinde yazan değerler AYNEN geçerlidir, onlarla çelişen değer verme; sadece metinde verilen değerleri ya da sorulan büyüklüğü değiştirerek yeni soru üret. Şekildeki değerler sabit olduğu için çıkmıştaki soruyu aynen sorma: aynı şekil üzerinden FARKLI bir büyüklük sor (ör. ivme yerine normal kuvvet, belli bir yolu alma süresi, hız, enerji) ya da metinde ek bir veri ver. Şekle ihtiyaç duyan ama listedeki bir şekli kullanamayan soru üretme.
+${figs.length ? `ŞEKİLLER: Aşağıdaki "sekilli_cikmislar" listesindeki soruların kağıttaki görüntüleri ekte, sırayla (F1, F2, ...). Bir yeni soru bu şekillerden birini kullanacaksa "figure":"F1" gibi yaz; öğrenciye o görüntü aynen gösterilecek. Şekli kullanan soruda şekildeki geometri, yönler ve şeklin üzerinde yazan değerler AYNEN geçerlidir, onlarla çelişen değer verme; sadece metinde verilen değerleri ya da sorulan büyüklüğü değiştirerek yeni soru üret. Şekildeki değerler sabit olduğu için çıkmıştaki soruyu aynen sorma: aynı şekil üzerinden FARKLI bir büyüklük sor (ör. ivme yerine normal kuvvet, belli bir yolu alma süresi, hız, enerji) ya da metinde ek bir veri ver. Çıkmışlardaki gibi görselli sor: üreteceğin hesap/problem sorularının HEPSİ (ve uygun olan diğer soruların da) listedeki şekillerden birine dayansın ve "figure" alanı dolu olsun; şekli konuyla ilgili olanı seç. Şekle ihtiyaç duyan ama listedeki bir şekli kullanamayan soru üretme.
 sekilli_cikmislar: ${JSON.stringify(figs.map(({path, ...x})=>x))}` : 'Şekil, grafik ya da çizim gerektiren soru üretme; soru metni tek başına yeterli olsun.'}
 Kurallar: sade Türkçe; çoktan seçmelide yanlış şıklar mantıklı görünsün ama kesin yanlış olsun, doğru şıkkın yeri rastgele olsun; boşluk doldurmada boşluğu ____ ile göster ve cevap 1-3 kelime olsun; eşleştirmede 3-5 çift olsun ve sağ taraflar birbirine çok benzemesin; kolay, orta, zor karışık. LaTeX kullanma.
 Konular: ${JSON.stringify(ctx)}
