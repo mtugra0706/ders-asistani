@@ -64,6 +64,9 @@ h3{font-size:15px;margin:0 0 6px}
 .qtext.blanks{font-weight:500}
 .blank-in{display:inline-block;width:130px;margin:0 4px;padding:3px 8px;border:none;border-bottom:2px solid var(--accent);background:var(--surface-2);border-radius:6px 6px 0 0;font:inherit;font-weight:600}
 .opts{display:grid;gap:8px}
+.focus-card{border-left:4px solid var(--accent)}
+.focus-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:6px;max-height:300px;overflow:auto;padding:4px}
+.focus-item{display:flex;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;cursor:pointer;font-size:14px}
 .qfig{margin:0 0 12px;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#fff}
 .qfig img{display:block;width:100%;max-height:520px;object-fit:contain;cursor:zoom-in}
 .qfig.small img{max-height:260px}
@@ -931,7 +934,7 @@ async function makeProfile(course){
   const b = busy('Hocanın tarzı analiz ediliyor…');
   try {
     const res = await gemini([{text:profilePrompt(course, qs, allTopicNames(course.id))}]);
-    await updateCourse(course.id, {profile:{...res, question_count:qs.length, generated_at:new Date().toISOString()}});
+    await updateCourse(course.id, {profile:{...res, exam_focus:course.profile?.exam_focus, question_count:qs.length, generated_at:new Date().toISOString()}});
     toast('Hoca profili hazır.');
   } catch(e){ toast(e.message, true); }
   b.done(); render();
@@ -2063,6 +2066,81 @@ function examTopicCard(c, f, maxN, totalExams, open){
           h('div',{class:'chips', style:{marginBottom:'4px'}}, h('span',{class:'chip'}, examLabel(q._doc)), q.qtype && h('span',{class:'chip'}, q.qtype), q.points!=null && h('span',{class:'chip'}, q.points+' puan')),
           h('div',{class:'small'}, q.text))))));
 }
+const examFocus = c=>{ const f = c.profile?.exam_focus; return f && arr(f.topics).length ? f : null; };
+function daysLeft(dateStr){ if(!dateStr) return null; const d = new Date(dateStr+'T00:00:00'); if(isNaN(d)) return null; const t = new Date(); t.setHours(0,0,0,0); return Math.round((d - t)/864e5); }
+function allTopicNamesFor(c){
+  const names = courseTopics(c.id).map(t=>t.name);
+  for (const f of topicFreq(c.id).values()) if(!names.some(n=>norm(n)===norm(f.name))) names.push(f.name);
+  return names;
+}
+function openExamFocus(c){
+  const cur = c.profile?.exam_focus || {};
+  const names = allTopicNamesFor(c);
+  if(!names.length) return toast('Önce slayt ya da çıkmış yükle.', true);
+  const chosen = new Set(arr(cur.topics).map(norm));
+  const date = h('input',{type:'date', value:cur.date||''});
+  const label = h('input',{type:'text', placeholder:'ör. Vize, Final', value:cur.label||''});
+  const note = h('textarea',{rows:3, placeholder:'Hocanın söylediği sınav konularını yaz ya da yapıştır (ör. "1-5. hafta, momentum, dönme hareketi hariç")',
+    style:{width:'100%', padding:'9px 11px', border:'1px solid var(--line)', borderRadius:'10px', background:'var(--surface)', resize:'vertical'}});
+  note.value = cur.note || '';
+  const boxes = names.map(n=>{ const cb = h('input',{type:'checkbox', checked:chosen.has(norm(n))}); cb.dataset.name = n; return h('label',{class:'focus-item'}, cb, n); });
+  const autoBtn = h('button',{class:'btn small', onclick:async()=>{
+    if(!note.value.trim()) return toast('Önce sınav konularını yaz.', true);
+    if(!needKey()) return;
+    autoBtn.disabled = true; autoBtn.textContent = 'Seçiliyor…';
+    try {
+      const res = await gemini([{text:`Ders: "${c.name}". Öğrenci sınav konularını şöyle yazdı: «${note.value.trim()}»
+Aşağıdaki konu listesinden sınava GİREN konuları seç. Hariç tutulanları seçme. Konu adlarını listeden birebir kopyala.
+Konu listesi: ${JSON.stringify(names)}
+SADECE şu JSON'u döndür: {"topics":["konu adı"]}`}], {timeout:25000});
+      const pick = new Set(arr(res.topics).map(norm));
+      boxes.forEach(b=>{ const cb = b.querySelector('input'); cb.checked = pick.has(norm(cb.dataset.name)); });
+      toast(`${pick.size} konu seçildi, kontrol edip kaydet.`);
+    } catch(e){ toast(e.message, true); }
+    autoBtn.disabled = false; autoBtn.textContent = 'Yazdığıma göre otomatik seç';
+  }}, 'Yazdığıma göre otomatik seç');
+  modal('Sınav konuları', h('div',{},
+    h('div',{class:'row'}, h('label',{class:'f', style:{flex:1}}, h('span',{},'Sınav'), label), h('label',{class:'f', style:{flex:1}}, h('span',{},'Tarih'), date)),
+    h('label',{class:'f'}, h('span',{},'Hocanın verdiği konular'), note),
+    h('div',{class:'row', style:{margin:'4px 0 8px'}}, autoBtn,
+      h('button',{class:'btn small', onclick:()=>boxes.forEach(b=>b.querySelector('input').checked = true)}, 'Hepsi'),
+      h('button',{class:'btn small', onclick:()=>boxes.forEach(b=>b.querySelector('input').checked = false)}, 'Hiçbiri')),
+    h('div',{class:'small muted', style:{marginBottom:'6px'}}, 'Sınava giren konular:'), h('div',{class:'focus-list'}, boxes)),
+    close=>[
+      cur.topics ? h('button',{class:'btn danger', onclick:async()=>{
+        try { await updateCourse(c.id, {profile:{...(c.profile||{}), exam_focus:null}}); close(); toast('Sınav konuları silindi.'); render(); } catch(e){ toast(e.message, true); }
+      }}, 'Temizle') : null,
+      h('button',{class:'btn primary', onclick:async()=>{
+        const topics = boxes.map(b=>b.querySelector('input')).filter(cb=>cb.checked).map(cb=>cb.dataset.name);
+        if(!topics.length) return toast('En az bir konu seç.', true);
+        try {
+          await updateCourse(c.id, {profile:{...(c.profile||{}), exam_focus:{label:label.value.trim(), date:date.value||'', note:note.value.trim(), topics}}});
+          S.focusOnly = true; close(); toast('Sınav konuları kaydedildi.'); render();
+        } catch(e){ toast(e.message, true); }
+      }}, 'Kaydet')]);
+}
+function examFocusCard(c, focus, pool){
+  if(!focus) return h('div',{class:'card', style:{padding:'12px 16px'}}, h('div',{class:'row', style:{alignItems:'center'}},
+    h('div',{class:'small muted', style:{flex:1, minWidth:'200px'}}, 'Sınav konularını yaz, sadece onlara odaklanalım.'),
+    h('button',{class:'btn small primary', onclick:()=>openExamFocus(c)}, '📌 Sınav konularını yaz')));
+  const dl = daysLeft(focus.date);
+  const fset = new Set(focus.topics.map(norm));
+  const fTopics = pool.filter(t=>fset.has(norm(t.name)));
+  const fQs = topicPastQs(c, focus.topics);
+  return h('div',{class:'card focus-card'},
+    h('div',{class:'row', style:{alignItems:'center'}},
+      h('div',{style:{flex:1, minWidth:'200px'}},
+        h('div',{style:{fontWeight:700, fontSize:'16px'}}, `📌 ${focus.label || 'Sınav'}${focus.date ? ' · '+new Date(focus.date+'T00:00:00').toLocaleDateString('tr-TR',{day:'numeric', month:'long'}) : ''}`),
+        h('div',{class:'small muted'}, [dl!=null ? (dl>0 ? `${dl} gün kaldı` : dl===0 ? 'Sınav bugün!' : 'Sınav geçti') : '', `${focus.topics.length} konu`, fQs.length ? `${fQs.length} çıkmış soru` : ''].filter(Boolean).join(' · '))),
+      h('label',{class:'small', style:{display:'flex', alignItems:'center', gap:'6px', cursor:'pointer'}},
+        h('input',{type:'checkbox', checked:S.focusOnly !== false, onchange:e=>{ S.focusOnly = e.target.checked; render(); }}), 'Sadece sınav konuları'),
+      h('button',{class:'btn small', onclick:()=>openExamFocus(c)}, 'Düzenle')),
+    focus.note ? h('div',{class:'small', style:{marginTop:'6px', whiteSpace:'pre-wrap'}}, focus.note) : null,
+    h('div',{class:'row', style:{marginTop:'10px'}},
+      fTopics.length ? h('button',{class:'btn small primary', onclick:()=>startQuiz(c, fTopics.length > 10 ? shuffle(fTopics).slice(0,10) : fTopics, 10, `Sınav quizi: ${focus.label || 'sınav konuları'}`)}, 'Sınav konularından quiz (10)') : null,
+      fTopics.length ? h('button',{class:'btn small', onclick:()=>startCards(c, fTopics.slice(0,8), 'Soru-cevap: sınav konuları')}, 'Soru-cevapla tekrar') : null,
+      fQs.length ? h('button',{class:'btn small', onclick:()=>practicePast(c, fQs, 'Sınav konularının çıkmışları')}, `Çıkmışlarını çöz (${fQs.length})`) : null));
+}
 function viewTopics(c){
   const topics = courseTopics(c.id);
   const fm = topicFreq(c.id);
@@ -2077,6 +2155,12 @@ function viewTopics(c){
 
   const allQs = courseQuestions(c.id);
   const quizPool = [...topics, ...examOnly.map(f=>examTopic(f.name))];
+  const focus = examFocus(c);
+  const fset = focus ? new Set(focus.topics.map(norm)) : null;
+  const filt = !!fset && S.focusOnly !== false;
+  const inFocus = name=>!filt || fset.has(norm(name));
+  const focusCard = (topics.length || examOnly.length) ? examFocusCard(c, focus, quizPool) : null;
+  const examOnlyV = examOnly.filter(f=>inFocus(f.name));
   const head = h('div',{class:'row', style:{marginBottom:'6px'}},
     h('button',{class:'btn primary', onclick:()=>openSlideUpload(c)}, '+ Slayt yükle'),
     quizPool.length ? h('button',{class:'btn', onclick:()=>{
@@ -2090,9 +2174,9 @@ function viewTopics(c){
       h('option',{value:'order', selected:S.topicSort==='order'},'Slayt sırası')));
 
   if(!slides.length) return examOnly.length
-    ? h('div',{class:'grid'}, head,
+    ? h('div',{class:'grid'}, head, focusCard,
         h('div',{class:'card', style:{padding:'12px 16px'}}, h('div',{class:'small muted'}, 'Slayt yok ama çıkmışlardan çalışabilirsin: konular çıkmış sorulardan çıkarıldı. Slayt yüklersen konu özetleri ve görseller de gelir.')),
-        ...examOnly.map((f,i)=>examTopicCard(c, f, maxN, totalExams, i===0)))
+        ...examOnlyV.map((f,i)=>examTopicCard(c, f, maxN, totalExams, i===0)))
     : h('div',{}, head, h('div',{class:'card empty'},
         h('h2',{},'Slayt ya da çıkmış yok'), h('p',{class:'muted'},'Ders slaytlarını ya da çıkmış sınavları yükle. Sadece çıkmış yüklesen de çıkmış tarzı sorularla çalışabilirsin.')));
 
@@ -2101,9 +2185,10 @@ function viewTopics(c){
       `${i+1}. ${d.title}`))) : null;
 
   return h('div',{class:'grid'},
-    head, nav,
+    head, focusCard, nav,
     ...slides.map((d,si)=>{
-      const list = sortTopics(arr(d.data?.topics));
+      const list = sortTopics(arr(d.data?.topics)).filter(t=>inFocus(t.name));
+      if(!list.length) return null;
       const hits = list.reduce((s,t)=>s+(fm.get(norm(t.name))?.count||0),0);
       return h('section',{class:'slidegroup', id:'slide-'+d.id},
         h('div',{class:'sghead'},
@@ -2116,10 +2201,10 @@ function viewTopics(c){
           h('button',{class:'btn small danger', onclick:()=>deleteDoc(d)}, 'Sil')),
         h('div',{class:'grid'}, list.map((t,i)=>topicCard(c, t, si===slides.length-1 && i===0, fm, maxN, totalExams))));
     }),
-    examOnly.length ? h('section',{class:'slidegroup'},
+    examOnlyV.length ? h('section',{class:'slidegroup'},
       h('div',{class:'sghead'}, h('div',{style:{flex:1, minWidth:0}}, h('h2',{style:{margin:0}}, 'Slaytlarda olmayan çıkmış konuları'),
-        h('div',{class:'small muted'}, `${examOnly.length} konu · çıkmış sorulardan`))),
-      h('div',{class:'grid'}, examOnly.map(f=>examTopicCard(c, f, maxN, totalExams, false)))) : null);
+        h('div',{class:'small muted'}, `${examOnlyV.length} konu · çıkmış sorulardan`))),
+      h('div',{class:'grid'}, examOnlyV.map(f=>examTopicCard(c, f, maxN, totalExams, false)))) : null);
 }
 
 function viewExams(c){
