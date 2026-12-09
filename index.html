@@ -64,6 +64,7 @@ h3{font-size:15px;margin:0 0 6px}
 .qtext.blanks{font-weight:500}
 .blank-in{display:inline-block;width:130px;margin:0 4px;padding:3px 8px;border:none;border-bottom:2px solid var(--accent);background:var(--surface-2);border-radius:6px 6px 0 0;font:inherit;font-weight:600}
 .opts{display:grid;gap:8px}
+sup.mx{font-size:.72em;line-height:0;vertical-align:.55em;font-weight:inherit}
 .learn-item{padding:8px 0;border-bottom:1px solid var(--line)}
 .learn-item:last-child{border-bottom:none}
 .learn-f{font-family:ui-monospace,Consolas,monospace;font-size:16px;background:var(--surface-2);padding:6px 10px;border-radius:8px;margin:4px 0;display:inline-block}
@@ -840,7 +841,7 @@ function filePicker(accept, multiple, label){
 const SUP = {'0':'⁰','1':'¹','2':'²','3':'³','4':'⁴','5':'⁵','6':'⁶','7':'⁷','8':'⁸','9':'⁹','+':'⁺','-':'⁻','n':'ⁿ','i':'ⁱ','(':'⁽',')':'⁾'};
 const SUB = {'0':'₀','1':'₁','2':'₂','3':'₃','4':'₄','5':'₅','6':'₆','7':'₇','8':'₈','9':'₉','+':'₊','-':'₋'};
 const GREEK = {alpha:'α',beta:'β',gamma:'γ',delta:'δ',Delta:'Δ',epsilon:'ε',theta:'θ',lambda:'λ',mu:'μ',pi:'π',rho:'ρ',sigma:'σ',Sigma:'Σ',tau:'τ',phi:'φ',omega:'ω',Omega:'Ω',infty:'∞'};
-const MATH_RE = /\\[a-zA-Z]+|sqrt\s*\{|frac\s*\{|\^|_\{|_\d|\$/;
+const MATH_RE = /\\[a-zA-Z]+|sqrt\s*\{|frac\s*\{|\^|_\{|_\d|\$|->/;
 function prettyMath(s){
   if(!MATH_RE.test(s)) return s;
   let t = s, prev;
@@ -856,14 +857,27 @@ function prettyMath(s){
   t = t.replace(/([A-Za-zα-ωΑ-Ω)])_(\d+)/g, (m,b,a)=>b+[...a].map(ch=>SUB[ch]).join(''));
   t = t.replace(/\\(cdot)/g, '·').replace(/\\(times)/g, '×').replace(/\\(div)/g, '÷').replace(/\\(pm)/g, '±').replace(/\\(leq|le)\b/g, '≤').replace(/\\(geq|ge)\b/g, '≥').replace(/\\(neq|ne)\b/g, '≠').replace(/\\(approx)/g, '≈').replace(/\\(to|rightarrow)\b/g, '→').replace(/\\(int)/g, '∫').replace(/\\(sum)/g, '∑').replace(/\\(lim)/g, 'lim').replace(/\\(sin|cos|tan|ln|log)/g, '$1');
   t = t.replace(/\\([A-Za-z]+)/g, (m,a)=>GREEK[a] || a);
+  t = t.replace(/\s*->\s*/g, ' → ');
   return t;
+}
+// Kalan üsleri (x^(2/x²), 0^+, e^-25) gerçek üst simge olarak göster
+const SUPX_RE = /\^\(((?:[^()]|\([^()]*\))*)\)|\^([+\-−]?[A-Za-z0-9.²³]+|[+\-−])/g;
+function supFragment(v){
+  const frag = document.createDocumentFragment(); let last = 0, m; SUPX_RE.lastIndex = 0;
+  while((m = SUPX_RE.exec(v))){ if(m.index > last) frag.append(v.slice(last, m.index)); const sp = document.createElement('sup'); sp.className = 'mx'; sp.textContent = (m[1] ?? m[2]); frag.append(sp); last = SUPX_RE.lastIndex; }
+  if(last < v.length) frag.append(v.slice(last));
+  return frag;
 }
 function prettifyNode(root){
   const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {acceptNode:n=>{
     const p = n.parentElement; if(!p || p.closest('textarea,input,script,style,code,.cm-content')) return NodeFilter.FILTER_REJECT;
     return MATH_RE.test(n.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP; }});
   const list = []; while(w.nextNode()) list.push(w.currentNode);
-  for (const n of list){ const v = prettyMath(n.nodeValue); if(v !== n.nodeValue) n.nodeValue = v; }
+  for (const n of list){
+    const v = prettyMath(n.nodeValue);
+    if(new RegExp(SUPX_RE.source).test(v) && n.parentNode){ n.parentNode.replaceChild(supFragment(v), n); continue; }
+    if(v !== n.nodeValue) n.nodeValue = v;
+  }
 }
 new MutationObserver(ms=>{ for (const m of ms){ if(m.type==='characterData') prettifyNode(m.target.parentElement || document.body); else m.addedNodes.forEach(n=>{ if(n.nodeType===3) prettifyNode(n.parentElement); else if(n.nodeType===1) prettifyNode(n); }); } })
   .observe(document.body, {childList:true, subtree:true, characterData:true});
