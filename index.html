@@ -64,6 +64,9 @@ h3{font-size:15px;margin:0 0 6px}
 .qtext.blanks{font-weight:500}
 .blank-in{display:inline-block;width:130px;margin:0 4px;padding:3px 8px;border:none;border-bottom:2px solid var(--accent);background:var(--surface-2);border-radius:6px 6px 0 0;font:inherit;font-weight:600}
 .opts{display:grid;gap:8px}
+.learn-item{padding:8px 0;border-bottom:1px solid var(--line)}
+.learn-item:last-child{border-bottom:none}
+.learn-f{font-family:ui-monospace,Consolas,monospace;font-size:16px;background:var(--surface-2);padding:6px 10px;border-radius:8px;margin:4px 0;display:inline-block}
 .focus-card{border-left:4px solid var(--accent)}
 .focus-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:6px;max-height:300px;overflow:auto;padding:4px}
 .focus-item{display:flex;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;cursor:pointer;font-size:14px}
@@ -252,6 +255,7 @@ function h(tag, attrs, ...kids){
     else if (k.startsWith('on') && typeof v==='function') el.addEventListener(k.slice(2), v);
     else if (k==='dataset') Object.assign(el.dataset, v);
     else if (k==='value') el.value = v;
+    else if (k==='html') el.innerHTML = v;
     else el.setAttribute(k, v===true ? '' : v);
   }
   for (const k of kids.flat(Infinity)){
@@ -2127,7 +2131,8 @@ function topicCard(c, t, open, fm, maxN, totalExams){
       t.pages && h('span',{class:'small muted'}, 's. '+t.pages)),
     h('div',{class:'topic-body'},
       h('div',{class:'tact'},
-        h('button',{class:'btn small primary', onclick:()=>startCards(c, [t], `Soru-cevap: ${t.name}`)}, 'Soru-cevapla öğren'),
+        h('button',{class:'btn small primary', onclick:()=>openLearn(c, t)}, '📘 Konuyu öğren (formül + püf)'),
+        h('button',{class:'btn small', onclick:()=>startCards(c, [t], `Soru-cevap: ${t.name}`)}, 'Soru-cevapla öğren'),
         h('button',{class:'btn small', onclick:()=>askTopic(c, t)}, 'Anlamadığım yeri sor'),
         h('button',{class:'btn small', onclick:()=>startQuiz(c, [t], 5, `Quiz: ${t.name}`)}, 'Bu konudan quiz (5 soru)'),
         f ? h('button',{class:'btn small', onclick:()=>practicePast(c, topicPastQs(c, [t.name]), `Çıkmışlar: ${t.name}`)}, `Çıkmış soruları çöz (${f.count})`) : null),
@@ -2148,6 +2153,54 @@ function topicCard(c, t, open, fm, maxN, totalExams){
 }
 
 function examTopic(name){ return {name, summary:'', key_points:[], terms:[], formulas:[], visuals:[], _exam:true}; }
+function openLearn(c, t, force){
+  if(!needKey()) return;
+  const key = 'da_learn_'+c.id+'_'+norm(t.name);
+  const body = h('div',{}, h('div',{class:'center-small muted'}, h('div',{class:'spin'}), 'Konu anlatımı hazırlanıyor (ilk seferde ~20 sn, sonra anında açılır)…'));
+  const close = sheet('📘 '+t.name, body);
+  const past = topicPastQs(c, [t.name]).slice(0, 12).map(q=>({tip:q.qtype, soru:str(q.text).slice(0,300), cozum:str(q.solution).slice(0,200)||undefined}));
+  const show = d=>{
+    const L = (title, items, fn)=> arr(items).length ? h('div',{class:'card', style:{marginBottom:'10px'}}, h('h3',{style:{marginTop:0}}, title), h('div',{}, arr(items).map(fn))) : null;
+    body.replaceChildren(
+      d.ozet ? h('div',{class:'card', style:{marginBottom:'10px'}}, h('h3',{style:{marginTop:0}}, 'Konu ne?'), h('div',{html:mdLite(str(d.ozet))})) : null,
+      L('🧮 Formüller', d.formuller, f=>h('div',{class:'learn-item'}, h('div',{style:{fontWeight:700}}, str(f.ad)), h('div',{class:'learn-f'}, str(f.formul)), f.semboller ? h('div',{class:'small muted'}, str(f.semboller)) : null, f.ne_zaman ? h('div',{class:'small'}, '➜ Ne zaman: '+str(f.ne_zaman)) : null)),
+      L('📏 Kurallar', d.kurallar, x=>h('div',{class:'learn-item', html:mdLite('• '+str(x))})),
+      L('💡 Püf noktaları', d.puf_noktalari, x=>h('div',{class:'learn-item', html:mdLite('• '+str(x))})),
+      L('⚠️ Sık yapılan hatalar', d.sik_hatalar, x=>h('div',{class:'learn-item', html:mdLite('• '+str(x))})),
+      d.hoca_nasil_soruyor ? h('div',{class:'card', style:{marginBottom:'10px'}}, h('h3',{style:{marginTop:0}}, '🎯 Hoca bu konuyu nasıl soruyor?'), h('div',{html:mdLite(str(d.hoca_nasil_soruyor))})) : null,
+      L('✍️ Adım adım çözümlü örnekler', d.ornekler, (o,k)=>{
+        const sol = h('div',{hidden:true, style:{marginTop:'8px'}}, h('ol',{}, arr(o.adimlar).map(a=>h('li',{html:mdLite(str(a))}))), o.sonuc ? h('div',{style:{fontWeight:700}}, 'Sonuç: '+str(o.sonuc)) : null);
+        return h('div',{class:'learn-item'},
+          h('div',{class:'small muted'}, `Örnek ${k+1}${o.seviye ? ' · '+o.seviye : ''}`),
+          h('div',{style:{fontWeight:600, whiteSpace:'pre-wrap'}}, str(o.soru)),
+          h('button',{class:'btn small', style:{marginTop:'6px'}, onclick:e=>{ sol.hidden = !sol.hidden; e.target.textContent = sol.hidden ? 'Önce kendin dene, sonra çözümü aç' : 'Çözümü gizle'; }}, 'Önce kendin dene, sonra çözümü aç'), sol);
+      }),
+      L('✅ Sınav öncesi kontrol listesi', d.kontrol_listesi, x=>h('div',{class:'learn-item'}, '☐ '+str(x))),
+      h('div',{class:'row', style:{marginTop:'6px'}},
+        h('button',{class:'btn primary', onclick:()=>{ close(); startQuiz(c, [t], 5, `Kendini dene: ${t.name}`); }}, 'Kendini dene (5 soru)'),
+        past.length ? h('button',{class:'btn', onclick:()=>{ close(); practicePast(c, topicPastQs(c, [t.name]), `Çıkmışlar: ${t.name}`); }}, `Çıkmışlarını çöz (${past.length})`) : null,
+        h('button',{class:'btn', onclick:()=>askTopic(c, t)}, 'Anlamadığım yeri sor'),
+        h('button',{class:'btn small', onclick:()=>{ close(); openLearn(c, t, true); }}, 'Yeniden oluştur')));
+  };
+  let cached = null; try { cached = JSON.parse(localStorage.getItem(key)); } catch {}
+  if(cached && !force) return show(cached);
+  gemini([{text:`Sen "${c.name}" dersinde birebir özel ders veren, sınav odaklı bir hocasın. Konu: "${t.name}".
+Öğrenci bu konuyu hiç bilmiyor olabilir. Amacın: sınavda bu konudan gelen HER soruyu %100 yapabilecek seviyeye getirmek. Kısa, net, sınav odaklı yaz; gereksiz hikaye ve benzetme yok.
+${t.summary ? 'Slayt özeti: '+JSON.stringify({ozet:t.summary, ana_noktalar:t.key_points, formuller:t.formulas}) : ''}
+Hocanın bu konudan sorduğu çıkmış sorular (tarzı ve kapsamı buradan anla): ${JSON.stringify(past)}
+SADECE şu JSON'u döndür:
+{"ozet":"konunun ne olduğu, 2-4 cümle",
+ "formuller":[{"ad":"formülün adı","formul":"düz metin formül (ör. v = v0 + a·t)","semboller":"her sembol ne demek, birimiyle","ne_zaman":"hangi tip soruda kullanılır"}],
+ "kurallar":["konunun temel kuralları / teoremleri, her biri tek cümle"],
+ "puf_noktalari":["sınavda işe yarayan kısa yollar, tanıma ipuçları: 'soruda X görürsen Y yap' gibi"],
+ "sik_hatalar":["öğrencilerin bu konuda en çok yaptığı hatalar"],
+ "hoca_nasil_soruyor":"çıkmışlara göre hocanın bu konuyu soruş tarzı ve dikkat ettiği noktalar",
+ "ornekler":[{"seviye":"kolay | orta | sınav seviyesi","soru":"örnek soru","adimlar":["1. adım: ne yapıyoruz ve neden, ara işlemle"],"sonuc":"cevap"}],
+ "kontrol_listesi":["sınavdan önce bilmesi gerekenler, kısa maddeler"]}
+Formüllerin hepsini eksiksiz ver. Örnekler kolaydan sınav seviyesine 4 tane olsun; en az biri çıkmışlardaki tarzda olsun. Sayısal konuysa örnekler hesaplı olsun ve her ara işlemi göster. LaTeX kullanma.`}], {timeout:60000})
+  .then(d=>{ if(!d || (!d.formuller && !d.kurallar && !d.ozet)) throw new Error('Anlatım oluşturulamadı, tekrar dene.'); try { localStorage.setItem(key, JSON.stringify(d)); } catch {} show(d); })
+  .catch(e=>body.replaceChildren(h('div',{class:'err'}, e.message)));
+}
 function examTopicCard(c, f, maxN, totalExams, open){
   const t = examTopic(f.name);
   const qs = topicPastQs(c, [f.name]);
@@ -2155,7 +2208,8 @@ function examTopicCard(c, f, maxN, totalExams, open){
     h('summary',{}, h('span',{class:'nm'}, f.name), freqBadge(f.count, maxN, f.exams.size, totalExams), h('span',{class:'small muted'}, 'çıkmışlardan')),
     h('div',{class:'topic-body'},
       h('div',{class:'tact'},
-        h('button',{class:'btn small primary', onclick:()=>practicePast(c, qs, `Çıkmışlar: ${f.name}`)}, `Çıkmış soruları çöz (${qs.length})`),
+        h('button',{class:'btn small primary', onclick:()=>openLearn(c, t)}, '📘 Konuyu öğren (formül + püf)'),
+        h('button',{class:'btn small', onclick:()=>practicePast(c, qs, `Çıkmışlar: ${f.name}`)}, `Çıkmış soruları çöz (${qs.length})`),
         h('button',{class:'btn small', onclick:()=>startQuiz(c, [t], 5, `Çıkmış tarzı: ${f.name}`)}, 'Çıkmış tarzı yeni sorular (5)'),
         h('button',{class:'btn small', onclick:()=>startCards(c, [t], `Soru-cevap: ${f.name}`)}, 'Soru-cevapla öğren'),
         h('button',{class:'btn small', onclick:()=>askTopic(c, t)}, 'Anlamadığım yeri sor')),
